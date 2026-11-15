@@ -176,6 +176,19 @@ pub fn validate_openai_upstream_body(body: &Value) -> Result<(), String> {
         ],
         "generationConfig",
     )?;
+    for key in ["maxOutputTokens", "candidateCount", "topK"] {
+        if generation
+            .get(key)
+            .is_some_and(|v| v.as_u64().map_or(true, |n| n == 0))
+        {
+            return Err(format!("generationConfig.{key} must be a positive integer"));
+        }
+    }
+    for key in ["temperature", "topP"] {
+        if generation.get(key).is_some_and(|v| !v.is_number()) {
+            return Err(format!("generationConfig.{key} must be a number"));
+        }
+    }
     if let Some(stops) = generation.get("stopSequences") {
         if array(stops, "stopSequences")?
             .iter()
@@ -195,6 +208,15 @@ pub fn validate_openai_upstream_body(body: &Value) -> Result<(), String> {
             .is_some_and(|v| !v.is_string() && !v.is_number())
         {
             return Err("thinkingLevel must be a string or number".into());
+        }
+        if thinking
+            .get("includeThoughts")
+            .is_some_and(|v| !v.is_boolean())
+            || thinking
+                .get("thinkingBudget")
+                .is_some_and(|v| v.as_i64().is_none())
+        {
+            return Err("Invalid includeThoughts or thinkingBudget type".into());
         }
     }
     if let Some(settings) = request.get("safetySettings") {
@@ -228,6 +250,21 @@ pub fn validate_openai_upstream_body(body: &Value) -> Result<(), String> {
             &["mode", "allowedFunctionNames"],
             "functionCallingConfig",
         )?;
+        let calling = &config["functionCallingConfig"];
+        if !matches!(
+            calling["mode"].as_str(),
+            Some("AUTO" | "ANY" | "NONE" | "VALIDATED")
+        ) {
+            return Err("Invalid function calling mode".into());
+        }
+        if let Some(names) = calling.get("allowedFunctionNames") {
+            if array(names, "allowedFunctionNames")?
+                .iter()
+                .any(|name| !name.is_string())
+            {
+                return Err("allowedFunctionNames must contain strings".into());
+            }
+        }
     }
     Ok(())
 }

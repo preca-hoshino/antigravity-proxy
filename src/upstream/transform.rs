@@ -351,7 +351,7 @@ fn split_tool_call_id(value: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn sanitize_function_name(name: &str) -> String {
+pub fn sanitize_function_name(name: &str) -> String {
     let bytes = name.as_bytes();
     if !bytes.is_empty()
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
@@ -373,6 +373,107 @@ fn sanitize_function_name(name: &str) -> String {
     }
 
     sanitized
+}
+
+pub fn openai_tool_call_id(call_id: &str, signature: Option<&str>) -> String {
+    match signature.filter(|signature| !signature.is_empty()) {
+        Some(signature) => format!("sig:{signature}:{call_id}"),
+        None => call_id.to_string(),
+    }
+}
+
+pub fn openai_tool_name(name: &str, tools: Option<&Value>) -> String {
+    tools.and_then(Value::as_array)
+        .and_then(|tools| tools.iter().filter_map(|tool| tool.get("function")?.get("name")?.as_str())
+            .find(|original| sanitize_function_name(original) == name))
+        .unwrap_or(name)
+        .to_string()
+}
+
+pub fn validate_openai_input(body: &Value) -> Result<(), String> {
+    if !body.is_object() {
+        return Err("Request body must be an object".into());
+    }
+    if body.get("model").is_some_and(|v| !v.is_string()) {
+        return Err("model must be a string".into());
+    }
+    if body.get("stream").is_some_and(|v| !v.is_boolean()) {
+        return Err("stream must be a boolean".into());
+    }
+    if let Some(effort) = body.get("reasoning_effort").or_else(|| body.get("reasoning").and_then(|v| v.get("effort"))) {
+        if !effort.as_str().is_some_and(|v| ["low", "minimal", "min", "medium", "med", "high", "xhigh", "extra", "max"].contains(&v.to_ascii_lowercase().as_str())) {
+            return Err("Unsupported reasoning effort".into());
+        }
+        let model = resolve_model_id(body["model"].as_str().unwrap_or("gemini-3.8-flash"));
+        let effort = effort.as_str().unwrap().to_ascii_lowercase();
+        if model == "gemini-3.1-pro" && !matches!(effort.as_str(), "low" | "minimal" | "min" | "high") {
+            return Err("gemini-3.1-pro supports low or high reasoning effort".into());
+        }
+        if (model.starts_with("claude-") || model == "gpt-oss-120b") && matches!(effort.as_str(), "xhigh" | "extra" | "max") {
+            return Err("This model does not support xhigh reasoning effort".into());
+        }
+    }
+    let messages = body.get("messages").and_then(Value::as_array).ok_or("messages must be an array")?;
+    if messages.is_empty() {
+        return Err("messages must not be empty".into());
+    }
+    for message in messages {
+        if !matches!(message.get("role").and_then(Value::as_str), Some("system" | "developer" | "user" | "assistant" | "tool" | "model")) {
+            return Err("Unsupported message role".into());
+        }
+        if let Some(calls) = message.get("tool_calls") {
+            let calls = calls.as_array().ok_or("tool_calls must be an array")?;
+            for call in calls {
+                validate_function(&call["function"])?;
+            }
+        }
+        if let Some(function) = message.get("function_call") {
+            validate_function(function)?;
+        }
+    }
+    if let Some(tools) = body.get("tools") {
+        let mut names = HashMap::new();
+        for tool in tools.as_array().ok_or("tools must be an array")? {
+            let name = tool["function"]["name"].as_str().filter(|name| !name.is_empty()).ok_or("Tool name must be non-empty")?;
+            if names.insert(sanitize_function_name(name), name).is_some() {
+                return Err("Tool names collide after upstream normalization".into());
+            }
+        }
+    }
+    if let Some(choice) = body.get("tool_choice") {
+        if let Some(name) = choice.get("function").and_then(|v| v.get("name")).and_then(Value::as_str) {
+            if !body.get("tools").and_then(Value::as_array).is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name)) {
+                return Err("tool_choice names an undeclared tool".into());
+            }
+        } else if !matches!(choice.as_str(), Some("auto" | "none" | "required")) {
+            return Err("Unsupported tool_choice".into());
+        }
+    }
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if body.get(key).is_some_and(|v| v.as_i64().map_or(true, |n| n <= 0)) {
+            return Err(format!("{key} must be a positive integer"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_function(function: &Value) -> Result<(), String> {
+    if function["name"].as_str().map_or(true, |name| name.is_empty()) {
+        return Err("Function call name must be non-empty".into());
+    }
+    if let Some(arguments) = function.get("arguments") {
+        let parsed;
+        let value = if let Some(text) = arguments.as_str() {
+            parsed = serde_json::from_str::<Value>(text).map_err(|_| "Function arguments must be valid JSON")?;
+            &parsed
+        } else {
+            arguments
+        };
+        if !value.is_object() {
+            return Err("Function arguments must be a JSON object".into());
+        }
+    }
+    Ok(())
 }
 
 fn merge_consecutive_function_responses(contents: Vec<Value>) -> Vec<Value> {
@@ -609,7 +710,7 @@ pub fn transform_to_google_body(
             if is_modern_flash_base_model(&base_model) {
                 // Tiered modern models (Flash, Argon, Hydrogen) already resolved to their exact upstream tier above
             } else if base_model.contains("gemini-3.1-pro") {
-                google_model = "gemini-3.1-pro-low".to_string();
+                google_model = format!("gemini-3.1-pro-{}", extracted_tier.unwrap_or("high"));
             } else if base_model.contains("gemini-3-pro") {
                 google_model = format!("gemini-3-pro-{}", extracted_tier.unwrap_or("high"));
             } else if base_model.contains("gemini-3-flash") {
@@ -634,7 +735,11 @@ pub fn transform_to_google_body(
         }
     }
 
-    let is_thinking_model = raw_model.contains("-thinking") || raw_model.contains("argon") || raw_model.contains("hydrogen");
+    if base_model == "gpt-oss-120b" {
+        google_model = format!("gpt-oss-120b-{}", extracted_tier.unwrap_or("medium"));
+    }
+
+    let is_thinking_model = raw_model.contains("-thinking") || google_model.contains("-thinking") || raw_model.contains("argon") || raw_model.contains("hydrogen");
     let is_image_model = google_model.contains("image") || google_model.contains("imagen");
     let is_gemini3_model = (google_model.contains("gemini-3") || google_model.contains("gemini-4") || google_model.contains("argon") || google_model.contains("hydrogen")) && !is_image_model;
 
@@ -650,8 +755,13 @@ pub fn transform_to_google_body(
 
     for m in messages {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        if role == "system" {
-            if let Some(content) = m.get("content").and_then(|c| c.as_str()) {
+        if role == "system" || role == "developer" {
+            let texts: Vec<&str> = match m.get("content") {
+                Some(Value::String(text)) => vec![text.as_str()],
+                Some(Value::Array(parts)) => parts.iter().filter_map(|part| part.get("text").and_then(Value::as_str)).collect(),
+                _ => Vec::new(),
+            };
+            for content in texts {
                 if !system_text.is_empty() {
                     system_text.push_str("\n\n");
                 }
@@ -693,7 +803,7 @@ pub fn transform_to_google_body(
                     tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()),
                 ) {
                     let clean_id = split_tool_call_id(id_str).0.to_string();
-                    tool_names.entry(clean_id).or_default().push(func_name.to_string());
+                    tool_names.entry(clean_id).or_default().push(sanitize_function_name(func_name));
                 }
             }
         }
@@ -735,7 +845,7 @@ pub fn transform_to_google_body(
             };
 
             let mut func_resp = serde_json::json!({
-                "name": final_name,
+                "name": sanitize_function_name(final_name),
                 "response": final_resp
             });
 
@@ -804,7 +914,7 @@ pub fn transform_to_google_body(
                         };
 
                         let mut func_call = serde_json::json!({
-                            "name": name,
+                            "name": sanitize_function_name(name),
                             "args": parsed_args
                         });
 
@@ -856,7 +966,7 @@ pub fn transform_to_google_body(
                 };
 
                 let mut func_call = serde_json::json!({
-                    "name": name,
+                    "name": sanitize_function_name(name),
                     "args": parsed_args
                 });
 
@@ -918,18 +1028,18 @@ pub fn transform_to_google_body(
 
     let mut generation_config = Map::new();
 
-    let requested_max_tokens = openai_body.get("max_tokens").and_then(|v| v.as_i64());
+    let requested_max_tokens = openai_body.get("max_completion_tokens").or_else(|| openai_body.get("max_tokens")).and_then(|v| v.as_i64());
     let has_explicit_budget = openai_body.get("thinking_budget").is_some()
         || openai_body.get("thinking").and_then(|t| t.get("budget_tokens")).is_some();
 
     let max_output_tokens = if google_model.contains("hydrogen") || google_model.contains("carbon") {
-        requested_max_tokens.unwrap_or(65536).min(262144)
+        requested_max_tokens.unwrap_or(262144).min(262144)
     } else if google_model.contains("claude-opus-5-5") || google_model.contains("claude-sonnet-5-5") {
         requested_max_tokens.unwrap_or(64000).min(128000)
     } else if is_gemini3_model {
         requested_max_tokens.unwrap_or(65536).min(65536)
     } else if is_thinking_model || has_explicit_budget || google_model.contains("claude") || google_model.contains("gemini-2") {
-        requested_max_tokens.unwrap_or(64000).max(64000).min(65536)
+        requested_max_tokens.unwrap_or(64000).min(65536)
     } else {
         requested_max_tokens.unwrap_or(4096)
     };
@@ -1001,7 +1111,7 @@ pub fn transform_to_google_body(
                     "thinkingLevel": level
                 }),
             );
-    } else if is_thinking_model {
+    } else if is_thinking_model || has_explicit_budget {
         let budget = openai_body
             .get("thinking_budget")
             .and_then(|b| b.as_i64())
@@ -1018,6 +1128,10 @@ pub fn transform_to_google_body(
                     "thinkingBudget": budget
                 }),
             );
+    }
+
+    if google_model == "gemini-4-hydrogen-xhigh" {
+        google_request["generationConfig"]["thinkingConfig"]["thinkingLevel"] = Value::Number(100.into());
     }
 
     if !system_instruction.is_null() {
@@ -1070,6 +1184,24 @@ pub fn transform_to_google_body(
         }
     }
 
+    if google_request.get("tools").is_some() {
+        let choice = openai_body.get("tool_choice");
+        let mode = match choice.and_then(Value::as_str) {
+            Some("none") => Some("NONE"),
+            Some("required") => Some("ANY"),
+            Some("auto") => Some("AUTO"),
+            _ if choice.and_then(|v| v.get("function")).is_some() => Some("ANY"),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            let mut config = serde_json::json!({"mode": mode});
+            if let Some(name) = choice.and_then(|v| v.get("function")).and_then(|v| v.get("name")).and_then(Value::as_str) {
+                config["allowedFunctionNames"] = serde_json::json!([sanitize_function_name(name)]);
+            }
+            google_request["toolConfig"] = serde_json::json!({"functionCallingConfig": config});
+        }
+    }
+
     serde_json::json!({
         "project": project_id,
         "model": google_model,
@@ -1084,6 +1216,75 @@ pub fn transform_to_google_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_history_tools_and_instruction_parts_survive_conversion() {
+        let signed_id = openai_tool_call_id("call_1", Some("signature+/="));
+        let input = serde_json::json!({
+            "model": "gemini-4-hydrogen", "reasoning_effort": "xhigh", "max_completion_tokens": 12345,
+            "labels": {"do_not_forward": true}, "request": {"debug": true},
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "System rule"}]},
+                {"role": "developer", "content": "Developer rule"},
+                {"role": "user", "content": [{"type": "text", "text": "Inspect image"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}]},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": signed_id, "type": "function", "function": {"name": "mcp.lookup", "arguments": "{\"labels\":{\"debug\":true}}"}}]},
+                {"role": "tool", "tool_call_id": signed_id, "content": "{\"project\":\"result\",\"metadata\":{\"trace\":true}}"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "mcp.lookup", "parameters": {"type": "object", "properties": {
+                "labels": {"type": "string", "minLength": 1}, "count": {"type": "integer", "minimum": 1}
+            }, "required": ["labels"]}}}],
+            "tool_choice": {"type": "function", "function": {"name": "mcp.lookup"}}
+        });
+        validate_openai_input(&input).unwrap();
+        let body = transform_to_google_body(&input, "project", false, "session", false);
+        crate::upstream::request_policy::validate_openai_upstream_body(&body).unwrap();
+        let request = &body["request"];
+        assert!(body.get("labels").is_none() && request.get("debug").is_none());
+        let instruction = request["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(instruction.contains("System rule\n\nDeveloper rule"));
+        assert_eq!(request["contents"].as_array().unwrap().len(), 3);
+        assert_eq!(request["contents"][0]["parts"][1]["inlineData"]["data"], "aGVsbG8=");
+        let call = &request["contents"][1]["parts"][0];
+        assert_eq!(call["thoughtSignature"], "signature+/=");
+        assert_eq!(call["functionCall"]["id"], "call_1");
+        assert_eq!(call["functionCall"]["name"], "mcp_lookup");
+        assert_eq!(call["functionCall"]["args"]["labels"]["debug"], true);
+        assert_eq!(request["contents"][2]["parts"][0]["functionResponse"]["id"], "call_1");
+        assert_eq!(request["contents"][2]["parts"][0]["functionResponse"]["name"], "mcp_lookup");
+        assert_eq!(request["contents"][2]["parts"][0]["functionResponse"]["response"]["metadata"]["trace"], true);
+        assert_eq!(request["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["labels"]["minLength"], 1);
+        assert_eq!(request["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0], "mcp_lookup");
+        assert_eq!(request["generationConfig"]["maxOutputTokens"], 12345);
+        assert_eq!(request["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+        assert_eq!(openai_tool_name("mcp_lookup", input.get("tools")), "mcp.lookup");
+    }
+
+    #[test]
+    fn base_model_reasoning_does_not_silently_downgrade() {
+        for (model, effort, expected) in [
+            ("gemini-3.1-pro", "high", "gemini-3.1-pro-high"),
+            ("gemini-3.1-pro", "low", "gemini-3.1-pro-low"),
+            ("gpt-oss-120b", "medium", "gpt-oss-120b-medium"),
+            ("claude-opus-5-5", "high", "claude-opus-5-5-high"),
+        ] {
+            let body = transform_to_google_body(&serde_json::json!({"model": model, "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "hello"}]}), "project", false, "session", false);
+            assert_eq!(body["model"], expected);
+        }
+        let body = transform_to_google_body(&serde_json::json!({"model": "claude-sonnet-4-6", "thinking_budget": 1234,
+            "messages": [{"role": "user", "content": "hello"}]}), "project", false, "session", false);
+        assert_eq!(body["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 1234);
+    }
+
+    #[test]
+    fn invalid_tool_arguments_and_ambiguous_names_are_rejected() {
+        let mut input = serde_json::json!({"messages": [{"role": "assistant", "tool_calls": [{"function": {"name": "lookup", "arguments": "invalid JSON"}}]}]});
+        assert!(validate_openai_input(&input).unwrap_err().contains("valid JSON"));
+        input = serde_json::json!({"messages": [{"role": "user", "content": "hello"}], "tools": [
+            {"function": {"name": "mcp.lookup"}}, {"function": {"name": "mcp_lookup"}}
+        ]});
+        assert!(validate_openai_input(&input).unwrap_err().contains("collide"));
+    }
 
     #[test]
     fn test_argon_resolution_and_transform() {
@@ -1148,7 +1349,11 @@ mod tests {
             });
             let res = transform_to_google_body(&req, "test-proj", false, "sess-1", false);
             assert_eq!(res["model"], model_name);
-            assert_eq!(res["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], *upper);
+            if *tier == "xhigh" {
+                assert_eq!(res["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+            } else {
+                assert_eq!(res["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], *upper);
+            }
         }
 
         // Hydrogen with reasoning_effort: "xhigh"
@@ -1159,7 +1364,8 @@ mod tests {
         });
         let res2 = transform_to_google_body(&req2, "test-proj", false, "sess-1", false);
         assert_eq!(res2["model"], "gemini-4-hydrogen-xhigh");
-        assert_eq!(res2["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "XHIGH");
+        assert_eq!(res2["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+        assert_eq!(res2["request"]["generationConfig"]["maxOutputTokens"], 262144);
     }
 
     #[test]

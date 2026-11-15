@@ -85,6 +85,10 @@ OpenAI 的 Antigravity 推理请求使用本地抓包确认的 `2.32.0` User-Age
 
 保留既有身份前缀、用户文本包裹、关键词配置、safetySettings、toolConfig 及 `enabledCreditTypes: ["GOOGLE_ONE_AI"]` 行为；其中 credits 可能涉及额度使用。未映射的 OpenAI 扩展字段不透传上游。抓包仅验证了 Gemini 请求，不能证明 Claude 行为相同，也不保证请求不可检测或模型能力不变。
 
+OpenAI 转换会合并 system/developer 文本及文本数组；`max_completion_tokens` 优先于 `max_tokens`。Hydrogen 的默认输出上限与样本一致为 262144，`xhigh` 映射为数字 `thinkingLevel: 100`，其他档位不外推数字值。Gemini 3.1 Pro 的 high/low 不再被强制降为 low；GPT OSS 基础名默认映射到原有 medium 上游 ID。
+
+工具声明、历史调用和结果统一规范化函数名，并在返回时恢复客户端工具名；冲突名称和无效 JSON 参数明确拒绝，避免静默替换成空参数。保留常见工具 Schema 长度/数量/数值约束，并支持 `tool_choice` 的 auto/none/required/指定函数。未知 OpenAI 扩展字段仍不直接转发。
+
 ### 命令行工具
 
 ```text

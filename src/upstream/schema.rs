@@ -116,7 +116,8 @@ pub fn clean_json_schema_for_antigravity(schema: &Value, aggressive: bool) -> Va
                             .collect();
                         result.insert(k.clone(), Value::Array(str_enums));
                     }
-                } else if k == "format" || k == "default" || k == "examples" {
+                } else if ["format", "default", "examples", "minimum", "maximum", "minItems", "maxItems",
+                    "minLength", "maxLength", "pattern", "nullable", "propertyOrdering"].contains(&k.as_str()) {
                     result.insert(k.clone(), v.clone());
                 }
             }
