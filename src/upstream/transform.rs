@@ -3,6 +3,128 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub struct SensitiveWordMatcher {
+    pattern: Option<regex::Regex>,
+}
+
+#[cfg(test)]
+mod sensitive_word_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deterministic_case_insensitive_longest_match_and_idempotence() {
+        let matcher = SensitiveWordMatcher::new(&["Code".into(), "Claude Code".into(), "GPT-5".into()]).unwrap();
+        let text = "Claude Code, claude code, GPT-5";
+        let expected = "C\u{034f}laude C\u{034f}ode, c\u{034f}laude c\u{034f}ode, G\u{034f}PT-5";
+        assert_eq!(matcher.obfuscate(text), expected);
+        assert_eq!(matcher.obfuscate(expected), expected);
+    }
+
+    #[test]
+    fn only_system_instruction_is_modified_in_both_formats() {
+        let matcher = SensitiveWordMatcher::new(&["Codex".into()]).unwrap();
+        let mut body = json!({"request": {
+            "systemInstruction": {"parts": [{"text": "Codex"}, {"inlineData": {"data": "Codex"}}]},
+            "system_instruction": "Codex",
+            "contents": [{"parts": [{"text": "Codex"}]}]
+        }});
+        matcher.apply(&mut body);
+        assert_eq!(body["request"]["systemInstruction"]["parts"][0]["text"], "C\u{034f}odex");
+        assert_eq!(body["request"]["system_instruction"], "C\u{034f}odex");
+        assert_eq!(body["request"]["contents"][0]["parts"][0]["text"], "Codex");
+        assert_eq!(body["request"]["systemInstruction"]["parts"][1]["inlineData"]["data"], "Codex");
+        let original = body.clone();
+        matcher.apply(&mut body);
+        assert_eq!(body, original);
+    }
+
+    #[test]
+    fn empty_words_preserve_original_payload() {
+        let matcher = SensitiveWordMatcher::new(&[]).unwrap();
+        let mut body = json!({"request": {"systemInstruction": "Codex"}});
+        let original = body.clone();
+        matcher.apply(&mut body);
+        assert_eq!(body, original);
+    }
+
+    #[test]
+    fn transformed_openai_system_instruction_is_processed_without_user_message() {
+        let matcher = SensitiveWordMatcher::new(&["Codex".into()]).unwrap();
+        let input = json!({"model": "gemini-4-argon", "messages": [
+            {"role": "system", "content": "Use Codex"},
+            {"role": "user", "content": "Codex"}
+        ]});
+        let mut body = transform_to_google_body(&input, "project", false, "session", false);
+        matcher.apply(&mut body);
+        let instruction = body["request"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(instruction.contains("Use C\u{034f}odex"));
+        assert!(body["request"]["contents"].to_string().contains("Codex"));
+    }
+}
+
+impl SensitiveWordMatcher {
+    pub fn new(words: &[String]) -> Result<Self, regex::Error> {
+        let mut words: Vec<&str> = words.iter().map(|word| word.trim())
+            .filter(|word| word.chars().count() >= 2 && !word.contains('\u{034f}'))
+            .collect();
+        words.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
+        words.dedup();
+        let pattern = if words.is_empty() {
+            None
+        } else {
+            let pattern = words.iter().map(|word| regex::escape(word)).collect::<Vec<_>>().join("|");
+            Some(regex::Regex::new(&format!("(?i:{pattern})"))?)
+        };
+        Ok(Self { pattern })
+    }
+
+    fn obfuscate(&self, text: &str) -> String {
+        let Some(pattern) = &self.pattern else { return text.to_owned(); };
+        pattern.replace_all(text, |captures: &regex::Captures<'_>| {
+            let matched = &captures[0];
+            let mut output = String::with_capacity(matched.len() + 2);
+            let mut chars = matched.chars().peekable();
+            let mut at_subword_start = true;
+            let mut inserted = false;
+            while let Some(ch) = chars.next() {
+                let is_word = ch.is_alphanumeric() || ch == '\u{034f}' || ch == '\u{200b}';
+                output.push(ch);
+                if is_word && at_subword_start && chars.peek().is_some_and(|next| next.is_alphanumeric() || *next == '\u{034f}' || *next == '\u{200b}') {
+                    output.push('\u{034f}');
+                    inserted = true;
+                }
+                at_subword_start = !is_word;
+            }
+            if !inserted {
+                if let Some((index, _)) = matched.char_indices().nth(1) {
+                    output.insert(index, '\u{034f}');
+                }
+            }
+            output
+        }).into_owned()
+    }
+
+    pub fn apply(&self, body: &mut Value) {
+        if self.pattern.is_none() { return; }
+        let Some(request) = body.get_mut("request").and_then(Value::as_object_mut) else { return; };
+        for key in ["systemInstruction", "system_instruction"] {
+            let Some(instruction) = request.get_mut(key) else { continue; };
+            if let Some(text) = instruction.as_str() {
+                *instruction = Value::String(self.obfuscate(text));
+            } else if let Some(parts) = instruction.get_mut("parts").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if let Some(text) = part.get_mut("text") {
+                        if let Some(value) = text.as_str() {
+                            *text = Value::String(self.obfuscate(value));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub const ANTIGRAVITY_SYSTEM_INSTRUCTION: &str = "<identity>\n\
 You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n\
 You are working with a USER to solve their task.\n\

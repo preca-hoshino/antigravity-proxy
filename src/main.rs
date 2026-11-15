@@ -50,8 +50,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cmd {
         Commands::Serve(args) => {
-            let broadcaster = logger::init_logger();
             let mut cfg = AppConfig::load_or_create(&args.config);
+            let level = cli.log_level.as_deref().unwrap_or(&cfg.server.log_level);
+            let broadcaster = logger::init_logger(level, cli.log_level.is_some())?;
 
             if args.host != "127.0.0.1" {
                 cfg.server.host = args.host.clone();
@@ -69,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let storage = AccountStorage::new(&config_arc.server.accounts_file);
             let account_manager = Arc::new(AccountManager::new(storage, config_arc.clone(), client.clone()));
 
-            let router = build_router(account_manager.clone(), config_arc.clone(), client, broadcaster);
+            let router = build_router(account_manager.clone(), config_arc.clone(), client, broadcaster)?;
 
             let addr: SocketAddr = format!("{}:{}", config_arc.server.host, config_arc.server.port).parse()?;
             let listener = tokio::net::TcpListener::bind(addr).await?;

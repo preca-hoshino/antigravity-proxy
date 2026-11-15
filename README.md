@@ -66,6 +66,16 @@ cp antigravity-accounts.example.json antigravity-accounts.json
 
 服务启动后，可通过浏览器访问对应地址查看管理面板。
 
+### 调试日志
+
+在 `config.toml` 的 `[server]` 下设置 `log_level = "debug"`，或使用 `antigravity-proxy --log-level debug serve` 开启调试日志。支持 `error`、`warn`、`info`（默认）、`debug` 和 `trace`；`RUST_LOG` 优先于配置文件，命令行参数优先于 `RUST_LOG`。
+
+DEBUG 会在终端输出推理接口上下游的 HTTP 请求、响应和流式分片；不记录管理接口、OAuth 和配额请求。**报文可能包含凭据、提示词及模型回复，日志不会脱敏，请勿公开或分享。** 更改日志配置后需要重启服务。
+
+### 系统指令关键词混淆
+
+可在 `config.toml` 的 `[features]` 中设置 `sensitive_words = ["示例词"]`。默认空列表表示关闭；修改后重启服务。Antigravity 通道的 OpenAI 和 Gemini 请求会对系统指令中的匹配词进行不区分大小写的确定性 U+034F 混淆，不修改用户消息；Gemini CLI 通道不受影响。相同文本和规则产生相同结果，但不保证缓存命中或规避上游检测，且可能影响模型理解和 token 计数。
+
 ### 命令行工具
 
 ```text

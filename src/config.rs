@@ -29,6 +29,8 @@ pub struct ServerConfig {
     pub accounts_file: String,
     #[serde(default)]
     pub proxy: Option<String>,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +71,8 @@ pub struct FeaturesConfig {
     pub jitter_min_ms: u64,
     #[serde(default = "default_jitter_max")]
     pub jitter_max_ms: u64,
+    #[serde(default)]
+    pub sensitive_words: Vec<String>,
 }
 
 fn default_host() -> String {
@@ -82,6 +86,9 @@ fn default_true() -> bool {
 }
 fn default_accounts_path() -> String {
     "antigravity-accounts.json".to_string()
+}
+fn default_log_level() -> String {
+    "info".to_string()
 }
 fn default_strategy() -> String {
     "hybrid".to_string()
@@ -129,6 +136,7 @@ impl Default for ServerConfig {
             enable_web: true,
             accounts_file: default_accounts_path(),
             proxy: None,
+            log_level: default_log_level(),
         }
     }
 }
@@ -174,6 +182,7 @@ impl Default for FeaturesConfig {
             jitter_enabled: true,
             jitter_min_ms: default_jitter_min(),
             jitter_max_ms: default_jitter_max(),
+            sensitive_words: Vec::new(),
         }
     }
 }

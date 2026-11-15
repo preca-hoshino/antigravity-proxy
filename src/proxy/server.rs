@@ -7,13 +7,46 @@ use crate::config::AppConfig;
 use crate::logger::LogBroadcaster;
 use crate::upstream::quota::{print_models_summary_table, FetchAvailableModelsResult};
 use axum::{
+    body::Body,
+    extract::Request,
+    middleware::{self, Next},
+    response::Response,
     routing::{delete, get, post},
     Router,
 };
+use futures_util::StreamExt;
 use reqwest::Client;
 use std::sync::Arc;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
+
+async fn wire_log(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if !crate::logger::wire_enabled()
+        || !(path.starts_with("/v1/") || path.starts_with("/v1beta/"))
+    {
+        return next.run(request).await;
+    }
+    let id = uuid::Uuid::new_v4();
+    tracing::debug!(target: "wire", %id, method = %request.method(), uri = %request.uri(), headers = ?request.headers(), "DOWNSTREAM request");
+    let (parts, body) = request.into_parts();
+    let body = Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+        match chunk {
+            Ok(bytes) => tracing::debug!(target: "wire", %id, body = %String::from_utf8_lossy(bytes), "DOWNSTREAM request chunk"),
+            Err(error) => tracing::debug!(target: "wire", %id, %error, "DOWNSTREAM request error"),
+        }
+    }));
+    let response = next.run(Request::from_parts(parts, body)).await;
+    tracing::debug!(target: "wire", %id, status = %response.status(), headers = ?response.headers(), "DOWNSTREAM response");
+    let (parts, body) = response.into_parts();
+    let body = Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+        match chunk {
+            Ok(bytes) => tracing::debug!(target: "wire", %id, body = %String::from_utf8_lossy(bytes), "DOWNSTREAM response chunk"),
+            Err(error) => tracing::debug!(target: "wire", %id, %error, "DOWNSTREAM response error"),
+        }
+    }));
+    Response::from_parts(parts, body)
+}
 
 fn print_startup_models_table(results: &[(String, FetchAvailableModelsResult)]) {
     if results.is_empty() {
@@ -114,10 +147,11 @@ pub fn build_router(
     config: Arc<AppConfig>,
     client: Client,
     broadcaster: Arc<LogBroadcaster>,
-) -> Router {
+) -> Result<Router, regex::Error> {
     let state = Arc::new(AppState {
         account_manager: account_manager.clone(),
         config: config.clone(),
+        sensitive_words: crate::upstream::transform::SensitiveWordMatcher::new(&config.features.sensitive_words)?,
         client,
         broadcaster,
     });
@@ -152,9 +186,10 @@ pub fn build_router(
                 "strategy": config_strategy
             })));
         }
+
     });
 
-    Router::new()
+    Ok(Router::new()
         // OpenAI Compatible endpoints
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -174,6 +209,51 @@ pub fn build_router(
         .route("/api/sse", get(sse_handler))
         // Embedded Frontend Static Assets fallback
         .fallback(static_handler)
+        .layer(middleware::from_fn(wire_log))
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state))
+}
+
+#[cfg(test)]
+mod wire_tests {
+            use super::*;
+            use axum::{body::to_bytes, routing::post};
+            use std::io::Write;
+            use tower::ServiceExt;
+            use tracing::instrument::WithSubscriber;
+
+            #[derive(Clone)]
+            struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+            impl Write for Capture {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            }
+
+            #[tokio::test]
+            async fn wire_logging_preserves_request_and_streamed_response() {
+                let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let capture = Capture(output.clone());
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(move || capture.clone())
+                    .finish();
+                async {
+                    let app = Router::new()
+                        .route("/v1/test", post(|body: String| async move { format!("reply:{body}") }))
+                        .layer(middleware::from_fn(wire_log));
+                    let request = Request::builder().method("POST").uri("/v1/test")
+                        .body(Body::from("hello")).unwrap();
+                    let response = app.oneshot(request).await.unwrap();
+                    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap(), "reply:hello");
+                }.with_subscriber(subscriber).await;
+                let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+                assert!(logs.contains("DOWNSTREAM request chunk") && logs.contains("hello"), "{logs}");
+                assert!(logs.contains("DOWNSTREAM response chunk") && logs.contains("reply:hello"), "{logs}");
+            }
 }

@@ -20,6 +20,7 @@ bytes = "1.10"
 sha2 = "0.10"
 uuid = { version = "1.11", features = ["v4", "fast-rng"] }
 rand = "0.8"
+regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -3,7 +3,7 @@ use crate::account::manager::AccountManager;
 use crate::config::AppConfig;
 use crate::logger::LogBroadcaster;
 use crate::upstream::headers::{get_gemini_cli_headers, get_impersonation_headers};
-use crate::upstream::transform::{determine_pool, is_sandbox_only_model, transform_to_google_body};
+use crate::upstream::transform::{determine_pool, is_sandbox_only_model, transform_to_google_body, SensitiveWordMatcher};
 use axum::{
     body::Body,
     extract::State,
@@ -12,6 +12,7 @@ use axum::{
     Json,
 };
 use reqwest::Client;
+use futures_util::StreamExt;
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -58,6 +59,7 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub client: Client,
     pub broadcaster: Arc<LogBroadcaster>,
+    pub sensitive_words: SensitiveWordMatcher,
 }
 
 pub async fn list_models() -> Response {
@@ -140,7 +142,10 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
         let fp = account.fingerprint.clone().unwrap();
 
         let endpoint = &endpoints[(attempt - 1) % endpoints.len()];
-        let google_body = transform_to_google_body(&body, &project_id, pool == "cli", &session_id, false);
+        let mut google_body = transform_to_google_body(&body, &project_id, pool == "cli", &session_id, false);
+        if pool != "cli" {
+            state.sensitive_words.apply(&mut google_body);
+        }
         let target_model = google_body
             .get("model")
             .and_then(|m| m.as_str())
@@ -152,6 +157,10 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
         } else {
             get_impersonation_headers(&access_token, &fp, Some(target_model))
         };
+
+        if crate::logger::wire_enabled() {
+            tracing::debug!(target: "wire", id = %request_id, url = %endpoint, headers = ?headers, body = %google_body, "UPSTREAM request");
+        }
 
         tracing::info!(
             model = %raw_model,
@@ -173,6 +182,7 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
         {
             Ok(upstream_res) => {
                 let status = upstream_res.status();
+                tracing::debug!(target: "wire", id = %request_id, %status, headers = ?upstream_res.headers(), "UPSTREAM response");
 
                 if status.is_success() {
                     state.broadcaster.broadcast(
@@ -181,8 +191,11 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                     );
 
                     if is_stream {
+                        let wire_id = request_id.clone();
                         let stream = transform_google_sse_to_openai_stream(
-                            upstream_res.bytes_stream(),
+                            upstream_res.bytes_stream().inspect(move |chunk| {
+                                if let Ok(bytes) = chunk { crate::logger::log_chunk(&wire_id, "UPSTREAM response", bytes); }
+                            }),
                             raw_model.clone(),
                             request_id.clone(),
                             include_usage,
@@ -199,6 +212,7 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                             .unwrap();
                     } else {
                         let text = upstream_res.text().await.unwrap_or_default();
+                        if crate::logger::wire_enabled() { crate::logger::log_chunk(&request_id, "UPSTREAM response", text.as_bytes()); }
                         let mut full_content = String::new();
                         let mut full_reasoning = String::new();
                         let mut tool_calls = Vec::new();
@@ -349,6 +363,7 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                     continue;
                 } else {
                     let err_body = upstream_res.text().await.unwrap_or_default();
+                    if crate::logger::wire_enabled() { crate::logger::log_chunk(&request_id, "UPSTREAM response", err_body.as_bytes()); }
                     tracing::error!(status = %status, account = %account.email, error = %err_body, "Google API error");
                     state.account_manager.mark_cooldown(&account.email, pool, 30_000).await;
                     continue;

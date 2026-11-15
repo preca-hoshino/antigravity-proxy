@@ -8,6 +8,7 @@ use axum::{
     Json,
 };
 use serde_json::Value;
+use futures_util::StreamExt;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -97,7 +98,7 @@ pub async fn gemini_native_handler(
     let access_token = account.access_token.clone().unwrap_or_default();
     let fp = account.fingerprint.clone().unwrap();
 
-    let antigravity_body = serde_json::json!({
+    let mut antigravity_body = serde_json::json!({
         "project": project_id,
         "model": clean_model,
         "userAgent": "antigravity",
@@ -105,9 +106,14 @@ pub async fn gemini_native_handler(
         "requestType": "agent",
         "request": body
     });
+    state.sensitive_words.apply(&mut antigravity_body);
 
     let endpoint = &endpoints[0];
+    let wire_id = Uuid::new_v4().to_string();
     let headers = get_impersonation_headers(&access_token, &fp, Some(clean_model));
+    if crate::logger::wire_enabled() {
+        tracing::debug!(target: "wire", id = %wire_id, url = %endpoint, headers = ?headers, body = %antigravity_body, "UPSTREAM request");
+    }
 
     match state
         .client
@@ -119,15 +125,19 @@ pub async fn gemini_native_handler(
     {
         Ok(upstream_res) => {
             let status = upstream_res.status();
+            tracing::debug!(target: "wire", id = %wire_id, %status, headers = ?upstream_res.headers(), "UPSTREAM response");
             if status.is_success() {
                 if is_streaming {
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "text/event-stream")
-                        .body(Body::from_stream(upstream_res.bytes_stream()))
+                        .body(Body::from_stream(upstream_res.bytes_stream().inspect(move |chunk| {
+                            if let Ok(bytes) = chunk { crate::logger::log_chunk(&wire_id, "UPSTREAM response", bytes); }
+                        })))
                         .unwrap();
                 } else {
                     let bytes = upstream_res.bytes().await.unwrap_or_default();
+                    if crate::logger::wire_enabled() { crate::logger::log_chunk(&wire_id, "UPSTREAM response", &bytes); }
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/json")
@@ -136,6 +146,7 @@ pub async fn gemini_native_handler(
                 }
             } else {
                 let err_text = upstream_res.text().await.unwrap_or_default();
+                if crate::logger::wire_enabled() { crate::logger::log_chunk(&wire_id, "UPSTREAM response", err_text.as_bytes()); }
                 return (
                     status,
                     Json(serde_json::json!({

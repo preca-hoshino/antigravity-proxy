@@ -35,6 +35,10 @@ use std::path::PathBuf;
 "#
 )]
 pub struct Cli {
+    /// Override the configured log level
+    #[arg(long, global = true, value_parser = ["error", "warn", "info", "debug", "trace"])]
+    pub log_level: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
