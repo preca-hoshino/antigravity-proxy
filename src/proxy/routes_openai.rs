@@ -4,7 +4,7 @@ use crate::config::AppConfig;
 use crate::logger::LogBroadcaster;
 use crate::upstream::headers::get_openai_inference_headers;
 use crate::upstream::request_policy::validate_openai_upstream_body;
-use crate::upstream::transform::{determine_pool, is_sandbox_only_model, transform_to_google_body, SensitiveWordMatcher};
+use crate::upstream::transform::{determine_pool, is_sandbox_only_model, openai_tool_call_id, openai_tool_name, transform_to_google_body, validate_openai_input, SensitiveWordMatcher};
 use axum::{
     body::Body,
     extract::State,
@@ -85,39 +85,141 @@ mod tests {
     use tower::ServiceExt;
 
     fn empty_state() -> Arc<AppState> {
-    let config = Arc::new(AppConfig::default());
-    let client = Client::builder().no_proxy().build().unwrap();
-    let storage = AccountStorage::new(std::env::temp_dir().join(format!("{}.json", Uuid::new_v4())));
-    Arc::new(AppState {
-        account_manager: Arc::new(AccountManager::new(storage, config.clone(), client.clone())),
-        config,
-        client,
-        broadcaster: Arc::new(LogBroadcaster::new()),
-        sensitive_words: SensitiveWordMatcher::new(&[]).unwrap(),
-    })
+        let config = Arc::new(AppConfig::default());
+        let client = Client::builder().no_proxy().build().unwrap();
+        let storage = AccountStorage::new(std::env::temp_dir().join(format!("{}.json", Uuid::new_v4())));
+        Arc::new(AppState {
+            account_manager: Arc::new(AccountManager::new(storage, config.clone(), client.clone())),
+            config,
+            client,
+            broadcaster: Arc::new(LogBroadcaster::new()),
+            sensitive_words: SensitiveWordMatcher::new(&[]).unwrap(),
+        })
     }
 
     #[tokio::test]
     async fn openai_catalog_and_suffix_validation_leave_gemini_catalog_unchanged() {
-    let response = list_models().await;
-    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    let ids: Vec<&str> = body["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
-    assert!(ids.contains(&"gemini-3.1-pro") && ids.contains(&"gpt-oss-120b"));
-    assert!(ids.iter().all(|id| validate_openai_model(id).is_ok()));
-
-    let app = Router::new().route("/v1/chat/completions", post(chat_completions)).with_state(empty_state());
-    for suffix in ["high", "medium", "low", "xhigh", "max", "thinking", "thinking-high"] {
-        let response = app.clone().oneshot(Request::builder().method("POST")
-            .uri("/v1/chat/completions").header("content-type", "application/json")
-            .body(Body::from(serde_json::json!({"model": format!("gemini-3.8-flash-{suffix}"), "messages": []}).to_string())).unwrap()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = list_models().await;
         let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-        assert_eq!(body["error"]["code"], "invalid_model");
+        let ids: Vec<&str> = body["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert!(ids.contains(&"gemini-3.1-pro") && ids.contains(&"gpt-oss-120b"));
+        assert!(ids.iter().all(|id| validate_openai_model(id).is_ok()));
+
+        let app = Router::new().route("/v1/chat/completions", post(chat_completions)).with_state(empty_state());
+        for suffix in ["high", "medium", "low", "xhigh", "max", "thinking", "thinking-high"] {
+            let response = app.clone().oneshot(Request::builder().method("POST")
+                .uri("/v1/chat/completions").header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"model": format!("gemini-3.8-flash-{suffix}"), "messages": []}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+            assert_eq!(body["error"]["code"], "invalid_model");
+        }
+
+        let gemini = super::super::routes_gemini::list_gemini_models().await;
+        let body: Value = serde_json::from_slice(&to_bytes(gemini.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(body["models"].as_array().unwrap().iter().any(|m| m["name"] == "models/gemini-3.8-flash-high"));
     }
 
-    let gemini = super::super::routes_gemini::list_gemini_models().await;
-    let body: Value = serde_json::from_slice(&to_bytes(gemini.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert!(body["models"].as_array().unwrap().iter().any(|m| m["name"] == "models/gemini-3.8-flash-high"));
+    #[tokio::test]
+    async fn local_upstream_receives_allowlisted_requests_and_agents_can_return_tools() {
+        use crate::account::storage::AntigravityAccount;
+        use crate::upstream::headers::generate_fingerprint;
+        use std::collections::HashMap;
+        use tokio::sync::mpsc;
+
+        let (sender, mut received) = mpsc::unbounded_channel();
+        let upstream = Router::new().route("/generate", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+            let sender = sender.clone();
+            async move {
+                let malformed = body["request"]["contents"][0]["parts"][0]["text"].as_str().unwrap().contains("malformed-response");
+                let length = body["request"]["contents"][0]["parts"][0]["text"].as_str().unwrap().contains("length-response");
+                sender.send((headers, body)).unwrap();
+                if malformed {
+                    return ([("content-type", "text/event-stream")], "data: invalid\n\n".to_string());
+                }
+                if length {
+                    let response = serde_json::json!({"response": {"candidates": [{"content": {"parts": [{"text": "partial"}]}, "finishReason": "MAX_TOKENS"}]}});
+                    return ([("content-type", "text/event-stream")], format!("data: {response}\n\n"));
+                }
+                let response = serde_json::json!({"response": {"candidates": [{"content": {"parts": [
+                    {"functionCall": {"id": "one", "name": "mcp_lookup", "args": {"project": "value", "metadata": {"debug": true}}}, "thoughtSignature": "signature+/="},
+                    {"functionCall": {"id": "two", "name": "mcp_lookup", "args": {"project": "other"}}}
+                ]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}}});
+                ([("content-type", "text/event-stream")], format!("data: {response}\n\ndata: [DONE]\n\n"))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/generate", listener.local_addr().unwrap());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, upstream).with_graceful_shutdown(async { let _ = shutdown_rx.await; }).await.unwrap();
+        });
+        let storage_path = std::env::temp_dir().join(format!("antigravity-proxy-test-{}.json", Uuid::new_v4()));
+        let mut config = AppConfig::default();
+        config.endpoints.sandbox = vec![endpoint];
+        let config = Arc::new(config);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let manager = Arc::new(AccountManager::new(AccountStorage::new(&storage_path), config.clone(), client.clone()));
+        manager.add_or_update_account(AntigravityAccount {
+            email: "test@example.invalid".into(), refresh_token: "unused".into(), access_token: Some("test-token".into()),
+            expires_at: Some(chrono::Utc::now().timestamp_millis() + 3_600_000), project_id: Some("test-project".into()),
+            health_score: 100.0, last_used: 0, token_usage: 0, cooldowns: HashMap::new(),
+            fingerprint: Some(generate_fingerprint(None)), quota: None,
+        }).await.unwrap();
+        let state = Arc::new(AppState { account_manager: manager, config, client,
+            broadcaster: Arc::new(LogBroadcaster::new()), sensitive_words: SensitiveWordMatcher::new(&[]).unwrap() });
+        let app = Router::new().route("/v1/chat/completions", post(chat_completions)).with_state(state);
+        let mut input = serde_json::json!({"model": "gemini-4-hydrogen", "reasoning_effort": "xhigh",
+            "messages": [{"role": "user", "content": "Use tools"}], "stream": false,
+            "tools": [{"type": "function", "function": {"name": "mcp.lookup", "parameters": {"type": "object", "properties": {"project": {"type": "string"}}}}}],
+            "labels": {"private": "not-forwarded"}, "user": "not-forwarded"});
+        let request = |input: &Value| Request::builder().method("POST").uri("/v1/chat/completions")
+            .header("content-type", "application/json").header("authorization", "Bearer downstream-token")
+            .header("cookie", "private=cookie").header("x-agent-id", "private-agent")
+            .body(Body::from(input.to_string())).unwrap();
+        let response = app.clone().oneshot(request(&input)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(result["model"], "gemini-4-hydrogen");
+        let calls = &result["choices"][0]["message"]["tool_calls"];
+        assert_eq!(calls[0]["id"], "sig:signature+/=:one");
+        assert_eq!(calls[0]["function"]["name"], "mcp.lookup");
+        let (headers, outbound) = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
+        assert_eq!(headers["authorization"], "Bearer test-token");
+        assert!(headers.keys().all(|name| ["authorization", "content-type", "user-agent", "accept", "host", "content-length", "transfer-encoding"].contains(&name.as_str())), "{headers:?}");
+        assert_eq!(outbound["model"], "gemini-4-hydrogen-xhigh");
+        assert_eq!(outbound["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], 100);
+        assert!(outbound.get("labels").is_none() && outbound.get("user").is_none());
+        validate_openai_upstream_body(&outbound).unwrap();
+
+        input["messages"].as_array_mut().unwrap().push(result["choices"][0]["message"].clone());
+        for call in calls.as_array().unwrap() {
+            input["messages"].as_array_mut().unwrap().push(serde_json::json!({"role": "tool", "tool_call_id": call["id"], "content": "{\"metadata\":{\"trace\":true}}"}));
+        }
+        input["stream"] = serde_json::json!(true);
+        let response = app.clone().oneshot(request(&input)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let output = std::str::from_utf8(&bytes).unwrap();
+        let events: Vec<Value> = output.lines().filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok()).collect();
+        assert!(events.iter().all(|event| event["model"] == "gemini-4-hydrogen"));
+        assert!(output.ends_with("data: [DONE]\n\n"));
+        let (_, outbound) = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
+        assert_eq!(outbound["request"]["contents"][1]["parts"][0]["thoughtSignature"], "signature+/=");
+        assert_eq!(outbound["request"]["contents"][1]["parts"][0]["functionCall"]["id"], "one");
+        assert_eq!(outbound["request"]["contents"][2]["parts"][0]["functionResponse"]["id"], "one");
+        assert_eq!(outbound["request"]["contents"][2]["parts"][0]["functionResponse"]["response"]["metadata"]["trace"], true);
+        input["stream"] = serde_json::json!(false);
+        input["messages"] = serde_json::json!([{"role": "user", "content": "length-response"}]);
+        let response = app.clone().oneshot(request(&input)).await.unwrap();
+        let result: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(result["choices"][0]["finish_reason"], "length");
+        input["messages"] = serde_json::json!([{"role": "user", "content": "malformed-response"}]);
+        let response = app.oneshot(request(&input)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        shutdown_tx.send(()).unwrap();
+        server.await.unwrap();
+        std::fs::remove_file(storage_path).unwrap();
     }
 }
 
@@ -136,6 +238,11 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                 "param": "model", "code": "invalid_model"
             }})),
         ).into_response();
+    }
+    if let Err(message) = validate_openai_input(&body) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
+            "message": message, "type": "invalid_request_error", "code": "invalid_request"
+        }}))).into_response();
     }
 
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -256,6 +363,7 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                                 if let Ok(bytes) = chunk { crate::logger::log_chunk(&wire_id, "UPSTREAM response", bytes); }
                             }),
                             raw_model.clone(),
+                            body.get("tools").cloned(),
                             request_id.clone(),
                             include_usage,
                             request_start,
@@ -270,13 +378,22 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                             .body(Body::from_stream(stream))
                             .unwrap();
                     } else {
-                        let text = upstream_res.text().await.unwrap_or_default();
+                        let text = match upstream_res.text().await {
+                            Ok(text) => text,
+                            Err(error) => {
+                                tracing::error!(%error, "Failed to read upstream response");
+                                return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": {
+                                    "message": "Failed to read upstream response", "type": "upstream_error", "code": 502
+                                }}))).into_response();
+                            }
+                        };
                         if crate::logger::wire_enabled() { crate::logger::log_chunk(&request_id, "UPSTREAM response", text.as_bytes()); }
                         let mut full_content = String::new();
                         let mut full_reasoning = String::new();
                         let mut tool_calls = Vec::new();
                         let mut seen_tool_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
                         let mut last_usage_meta: Option<Value> = None;
+                        let mut upstream_finish_reason = None;
 
                         for line in text.lines() {
                             let trimmed = line.trim();
@@ -284,13 +401,31 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                                 if data_str == "[DONE]" {
                                     break;
                                 }
-                                if let Ok(json) = serde_json::from_str::<Value>(data_str) {
+                                let json = match serde_json::from_str::<Value>(data_str) {
+                                    Ok(json) => json,
+                                    Err(error) => {
+                                        tracing::error!(%error, "Invalid upstream SSE JSON");
+                                        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": {
+                                            "message": "Invalid upstream SSE JSON", "type": "upstream_error", "code": 502
+                                        }}))).into_response();
+                                    }
+                                };
+                                {
                                     let resp_obj = json.get("response").unwrap_or(&json);
+                                    if resp_obj.get("error").is_some() || json.get("error").is_some() {
+                                        tracing::error!("Upstream returned an error event");
+                                        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": {
+                                            "message": "Upstream returned an error event", "type": "upstream_error", "code": 502
+                                        }}))).into_response();
+                                    }
                                     if let Some(um) = resp_obj.get("usageMetadata") {
                                         last_usage_meta = Some(um.clone());
                                     }
                                     if let Some(candidates) = resp_obj.get("candidates").and_then(|c| c.as_array()) {
                                         if let Some(first_cand) = candidates.first() {
+                                            if let Some(reason) = first_cand.get("finishReason").and_then(Value::as_str) {
+                                                upstream_finish_reason = Some(reason.to_string());
+                                            }
                                             if let Some(parts) = first_cand.get("content").and_then(|c| c.get("parts")).and_then(|p| p.as_array()) {
                                                 for part in parts {
                                                     if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
@@ -302,7 +437,8 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                                                     }
                                                     if let Some(fc) = part.get("functionCall") {
                                                         let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                                                        let call_id = fc.get("id").and_then(|id| id.as_str()).unwrap_or("call_generated");
+                                                        let generated_id = format!("call_{}", Uuid::new_v4().simple());
+                                                        let call_id = fc.get("id").and_then(|id| id.as_str()).unwrap_or(&generated_id);
                                                         let dedupe_key = format!("{}:{}", call_id, name);
 
                                                         if !seen_tool_calls.contains(&dedupe_key) {
@@ -312,10 +448,10 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                                                             }).unwrap_or_else(|| "{}".to_string());
 
                                                             tool_calls.push(serde_json::json!({
-                                                                "id": call_id,
+                                                                "id": openai_tool_call_id(call_id, part.get("thoughtSignature").and_then(Value::as_str)),
                                                                 "type": "function",
                                                                 "function": {
-                                                                    "name": name,
+                                                                    "name": openai_tool_name(name, body.get("tools")),
                                                                     "arguments": args
                                                                 }
                                                             }));
@@ -385,7 +521,13 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
                             message_obj.as_object_mut().unwrap().insert("reasoning_content".to_string(), Value::String(full_reasoning));
                         }
 
-                        let finish_reason = if !tool_calls.is_empty() { "tool_calls" } else { "stop" };
+                        let finish_reason = if !tool_calls.is_empty() { "tool_calls" } else {
+                            match upstream_finish_reason.as_deref() {
+                                Some("MAX_TOKENS") => "length",
+                                Some("SAFETY") => "content_filter",
+                                _ => "stop",
+                            }
+                        };
 
                         let mut res_json = serde_json::json!({
                             "id": request_id,

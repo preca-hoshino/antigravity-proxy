@@ -6,10 +6,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use crate::logger::LogBroadcaster;
+use crate::upstream::transform::{openai_tool_call_id, openai_tool_name};
 
 pub fn transform_google_sse_to_openai_stream(
     mut upstream_stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
     model: String,
+    tools: Option<Value>,
     request_id: String,
     include_usage: bool,
     start_time: Instant,
@@ -17,7 +19,7 @@ pub fn transform_google_sse_to_openai_stream(
 ) -> impl Stream<Item = Result<String, std::io::Error>> + Send + 'static {
     stream! {
         let created = chrono::Utc::now().timestamp();
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         let mut emitted_role = false;
         let mut current_tool_calls_active = false;
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
@@ -25,18 +27,28 @@ pub fn transform_google_sse_to_openai_stream(
         let mut first_token_time: Option<Instant> = None;
         let mut raw_usage_obj: Option<Value> = None;
 
-        while let Some(chunk_res) = futures_util::StreamExt::next(&mut upstream_stream).await {
+        'upstream: while let Some(chunk_res) = futures_util::StreamExt::next(&mut upstream_stream).await {
             let chunk = match chunk_res {
                 Ok(c) => c,
-                Err(_) => break,
+                Err(error) => {
+                    tracing::error!(%error, "Upstream stream failed");
+                    yield Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, error));
+                    return;
+                }
             };
 
-            let text = String::from_utf8_lossy(&chunk);
-            buffer.push_str(&text);
+            buffer.extend_from_slice(&chunk);
 
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
+            while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line = match std::str::from_utf8(&buffer[..pos]) {
+                    Ok(line) => line.trim().to_string(),
+                    Err(error) => {
+                        tracing::error!(%error, "Invalid UTF-8 in upstream SSE event");
+                        yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+                        return;
+                    }
+                };
+                buffer.drain(..=pos);
 
                 if line.is_empty() {
                     continue;
@@ -44,11 +56,25 @@ pub fn transform_google_sse_to_openai_stream(
 
                 if let Some(data_str) = line.strip_prefix("data: ") {
                     if data_str == "[DONE]" {
-                        break;
+                        buffer.clear();
+                        break 'upstream;
                     }
 
-                    if let Ok(json) = serde_json::from_str::<Value>(data_str) {
+                    let json = match serde_json::from_str::<Value>(data_str) {
+                        Ok(json) => json,
+                        Err(error) => {
+                            tracing::error!(%error, "Invalid upstream SSE JSON");
+                            yield Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+                            return;
+                        }
+                    };
+                    {
                         let response_obj = json.get("response").unwrap_or(&json);
+                        if response_obj.get("error").is_some() || json.get("error").is_some() {
+                            tracing::error!("Upstream returned an error event");
+                            yield Err(std::io::Error::new(std::io::ErrorKind::Other, "Upstream returned an error event"));
+                            return;
+                        }
 
                         if let Some(usage_meta) = response_obj.get("usageMetadata") {
                             raw_usage_obj = Some(usage_meta.clone());
@@ -121,21 +147,23 @@ pub fn transform_google_sse_to_openai_stream(
                                         }
                                         current_tool_calls_active = true;
                                         let name = func_call.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                                        let call_id = func_call.get("id").and_then(|id| id.as_str()).unwrap_or("call_generated");
+                                        let generated_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+                                        let call_id = func_call.get("id").and_then(|id| id.as_str()).unwrap_or(&generated_id);
                                         let dedupe_key = format!("{}:{}", call_id, name);
 
                                         if !seen_tool_calls.contains(&dedupe_key) {
+                                            let tool_index = seen_tool_calls.len();
                                             seen_tool_calls.insert(dedupe_key);
                                             let args = func_call.get("args").map(|a| {
                                                 if a.is_string() { a.as_str().unwrap().to_string() } else { a.to_string() }
                                             }).unwrap_or_else(|| "{}".to_string());
 
                                             let tool_call_obj = serde_json::json!([{
-                                                "index": 0,
-                                                "id": call_id,
+                                                "index": tool_index,
+                                                "id": openai_tool_call_id(call_id, part.get("thoughtSignature").and_then(Value::as_str)),
                                                 "type": "function",
                                                 "function": {
-                                                    "name": name,
+                                                    "name": openai_tool_name(name, tools.as_ref()),
                                                     "arguments": args
                                                 }
                                             }]);
@@ -189,6 +217,12 @@ pub fn transform_google_sse_to_openai_stream(
                     }
                 }
             }
+        }
+
+        if buffer.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            tracing::error!("Incomplete upstream SSE event");
+            yield Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Incomplete upstream SSE event"));
+            return;
         }
 
         // Calculate and log metrics
@@ -270,5 +304,53 @@ pub fn transform_google_sse_to_openai_stream(
         }
 
         yield Ok("data: [DONE]\n\n".to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{stream, StreamExt};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn split_utf8_parallel_tools_and_signatures_survive_streaming() {
+        let response = json!({"response": {"candidates": [{"content": {"parts": [
+            {"text": "\u{4f60}\u{597d}"},
+            {"functionCall": {"id": "one", "name": "mcp_lookup", "args": {"key": 1}}, "thoughtSignature": "signature+/="},
+            {"functionCall": {"id": "two", "name": "mcp_lookup", "args": {"key": 2}}}
+        ]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}}});
+        let wire = format!("data: {response}\n\ndata: [DONE]\n\n");
+        let input = stream::iter(wire.into_bytes().into_iter().map(|byte| Ok(Bytes::from(vec![byte]))));
+        let output = transform_google_sse_to_openai_stream(input, "gemini-4-argon".into(),
+            Some(json!([{"function": {"name": "mcp.lookup"}}])), "test".into(), true, Instant::now(), Arc::new(LogBroadcaster::new()));
+        futures_util::pin_mut!(output);
+        let mut events = Vec::new();
+        while let Some(event) = output.next().await {
+            events.push(event.unwrap());
+        }
+        assert_eq!(events.last().unwrap(), "data: [DONE]\n\n");
+        let events: Vec<Value> = events.iter().filter_map(|event| serde_json::from_str(event.trim().strip_prefix("data: ")?).ok()).collect();
+        assert!(events.iter().any(|event| event["choices"][0]["delta"]["content"] == "\u{4f60}\u{597d}"));
+        let calls: Vec<&Value> = events.iter().filter_map(|event| event["choices"][0]["delta"]["tool_calls"].get(0)).collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["index"], 0);
+        assert_eq!(calls[1]["index"], 1);
+        assert_eq!(calls[0]["id"], "sig:signature+/=:one");
+        assert_eq!(calls[0]["function"]["name"], "mcp.lookup");
+        assert!(events.iter().all(|event| event["model"] == "gemini-4-argon"));
+        assert_eq!(events.last().unwrap()["usage"]["total_tokens"], 12);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_incomplete_sse_is_not_reported_as_success() {
+        for wire in ["data: invalid\n\n", "data: {\"response\":", "data: {\"error\":{\"code\":503}}\n\n"] {
+            let input = stream::iter(vec![Ok(Bytes::from_static(wire.as_bytes()))]);
+            let output = transform_google_sse_to_openai_stream(input, "gemini-4-argon".into(), None,
+                "test".into(), false, Instant::now(), Arc::new(LogBroadcaster::new()));
+            futures_util::pin_mut!(output);
+            assert!(output.next().await.unwrap().is_err());
+            assert!(output.next().await.is_none());
+        }
     }
 }
