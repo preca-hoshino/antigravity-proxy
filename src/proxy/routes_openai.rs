@@ -19,40 +19,34 @@ use uuid::Uuid;
 
 pub const SUPPORTED_MODELS: &[&str] = &[
     "gemini-4-argon",
-    "gemini-4-argon-high",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-low",
     "gemini-4-hydrogen",
-    "gemini-4-hydrogen-xhigh",
-    "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-low",
     "gemini-3.8-flash",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
     "gemini-3.7-flash",
-    "gemini-3.7-flash-high",
-    "gemini-3.7-flash-medium",
-    "gemini-3.7-flash-low",
-    "gemini-3.1-pro-high",
-    "gemini-3.1-pro-low",
+    "gemini-3.1-pro",
     "gemini-3-flash",
     "gemini-2.5-pro",
     "gemini-2.5-flash",
     "claude-opus-5-5",
-    "claude-opus-5-5-high",
-    "claude-opus-5-5-medium",
-    "claude-opus-5-5-low",
     "claude-sonnet-5-5",
-    "claude-sonnet-5-5-high",
-    "claude-sonnet-5-5-medium",
-    "claude-sonnet-5-5-low",
     "claude-sonnet-4-6",
     "claude-opus-4-6",
     "claude-sonnet-4-5",
-    "gpt-oss-120b-medium",
+    "gpt-oss-120b",
 ];
+
+fn validate_openai_model(model: &str) -> Result<(), &'static str> {
+    if model.trim().is_empty() {
+        return Err("model must be a non-empty base model ID");
+    }
+    let lower = model.to_ascii_lowercase();
+    if ["-high", "-medium", "-low", "-xhigh", "-max", "-minimal", "-min", "-thinking"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err("Use a base model ID and reasoning_effort instead of a reasoning suffix");
+    }
+    Ok(())
+}
 
 pub struct AppState {
     pub account_manager: Arc<AccountManager>,
@@ -82,12 +76,66 @@ pub async fn list_models() -> Response {
     .into_response()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::to_bytes, http::Request, routing::post, Router};
+    use crate::account::storage::AccountStorage;
+    use tower::ServiceExt;
+
+    fn empty_state() -> Arc<AppState> {
+    let config = Arc::new(AppConfig::default());
+    let client = Client::builder().no_proxy().build().unwrap();
+    let storage = AccountStorage::new(std::env::temp_dir().join(format!("{}.json", Uuid::new_v4())));
+    Arc::new(AppState {
+        account_manager: Arc::new(AccountManager::new(storage, config.clone(), client.clone())),
+        config,
+        client,
+        broadcaster: Arc::new(LogBroadcaster::new()),
+        sensitive_words: SensitiveWordMatcher::new(&[]).unwrap(),
+    })
+    }
+
+    #[tokio::test]
+    async fn openai_catalog_and_suffix_validation_leave_gemini_catalog_unchanged() {
+    let response = list_models().await;
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let ids: Vec<&str> = body["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"gemini-3.1-pro") && ids.contains(&"gpt-oss-120b"));
+    assert!(ids.iter().all(|id| validate_openai_model(id).is_ok()));
+
+    let app = Router::new().route("/v1/chat/completions", post(chat_completions)).with_state(empty_state());
+    for suffix in ["high", "medium", "low", "xhigh", "max", "thinking", "thinking-high"] {
+        let response = app.clone().oneshot(Request::builder().method("POST")
+            .uri("/v1/chat/completions").header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({"model": format!("gemini-3.8-flash-{suffix}"), "messages": []}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_model");
+    }
+
+    let gemini = super::super::routes_gemini::list_gemini_models().await;
+    let body: Value = serde_json::from_slice(&to_bytes(gemini.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(body["models"].as_array().unwrap().iter().any(|m| m["name"] == "models/gemini-3.8-flash-high"));
+    }
+}
+
 pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let raw_model = body
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("gemini-3.8-flash-high")
+        .unwrap_or("gemini-3.8-flash")
         .to_string();
+
+    if let Err(message) = validate_openai_model(&raw_model) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": {
+                "message": message, "type": "invalid_request_error",
+                "param": "model", "code": "invalid_model"
+            }})),
+        ).into_response();
+    }
 
     let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let include_usage = body

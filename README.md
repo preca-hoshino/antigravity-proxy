@@ -9,7 +9,8 @@ Antigravity Proxy 是一个将 Google Cloud Code 内部 API（Antigravity）桥�
 - **OpenAI 兼容端点**
   - `/v1/chat/completions`（流式与非流式）
   - `/v1/models`
-  - 支持通过 `reasoning_effort` (`low`, `medium`, `high`) 或模型名称后缀控制思考推理档位。
+  - 只公开基础模型名，通过 `reasoning_effort` (`low`, `medium`, `high`；Hydrogen 另支持 `xhigh`) 控制推理档位。
+  - 带 `-high`、`-medium`、`-low`、`-xhigh`、`-max`、`-thinking` 等推理后缀的模型请求返回 `400 invalid_model`；旧客户端需要改用基础模型名和参数。上游内部模型 ID 不受此限制。
 - **Gemini 原生端点**
   - `/v1beta/models/{model}:{action}`
   - `/v1/models/{model}:{action}`
