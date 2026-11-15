@@ -2,7 +2,8 @@ use super::stream::transform_google_sse_to_openai_stream;
 use crate::account::manager::AccountManager;
 use crate::config::AppConfig;
 use crate::logger::LogBroadcaster;
-use crate::upstream::headers::{get_gemini_cli_headers, get_impersonation_headers};
+use crate::upstream::headers::get_openai_inference_headers;
+use crate::upstream::request_policy::validate_openai_upstream_body;
 use crate::upstream::transform::{determine_pool, is_sandbox_only_model, transform_to_google_body, SensitiveWordMatcher};
 use axum::{
     body::Body,
@@ -194,16 +195,26 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Js
         if pool != "cli" {
             state.sensitive_words.apply(&mut google_body);
         }
+        if let Err(error) = validate_openai_upstream_body(&google_body) {
+            tracing::error!(%error, "Blocked an upstream request outside the protocol allowlist");
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
+                "message": error, "type": "invalid_request_error", "code": "invalid_upstream_body"
+            }}))).into_response();
+        }
         let target_model = google_body
             .get("model")
             .and_then(|m| m.as_str())
             .unwrap_or(&raw_model);
 
         let is_claude = target_model.contains("claude");
-        let headers = if pool == "cli" && !is_claude {
-            get_gemini_cli_headers(&access_token, &fp)
-        } else {
-            get_impersonation_headers(&access_token, &fp, Some(target_model))
+        let headers = match get_openai_inference_headers(&access_token, &fp, pool == "cli" && !is_claude) {
+            Ok(headers) => headers,
+            Err(error) => {
+                tracing::error!(%error, "Invalid upstream authentication header");
+                return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": {
+                    "message": "Invalid upstream authentication header", "type": "upstream_error", "code": 502
+                }}))).into_response();
+            }
         };
 
         if crate::logger::wire_enabled() {

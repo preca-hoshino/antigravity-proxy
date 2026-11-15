@@ -218,3 +218,39 @@ pub fn get_gemini_cli_headers(access_token: &str, fingerprint: &DeviceFingerprin
 
     headers
 }
+
+pub fn get_openai_inference_headers(
+    access_token: &str,
+    fingerprint: &DeviceFingerprint,
+    is_cli: bool,
+) -> Result<HeaderMap, reqwest::header::InvalidHeaderValue> {
+    let authorization = HeaderValue::from_str(&format!("Bearer {access_token}"))?;
+    if is_cli {
+        return Ok(get_gemini_cli_headers(access_token, fingerprint));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, authorization);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(USER_AGENT, HeaderValue::from_static(
+        "antigravity/hub/2.32.0 (aidev_client; os_type=windows; arch=amd64; cl=1021519450)",
+    ));
+    Ok(headers)
+}
+
+#[cfg(test)]
+mod inference_tests {
+    use super::*;
+
+    #[test]
+    fn inference_headers_exclude_device_and_quota_metadata() {
+        let fingerprint = generate_fingerprint(None);
+        let headers = get_openai_inference_headers("test-token", &fingerprint, false).unwrap();
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers[AUTHORIZATION], "Bearer test-token");
+        assert!(headers[USER_AGENT].to_str().unwrap().contains("2.32.0"));
+        assert!(!headers.contains_key("x-client-device-id"));
+        assert!(!headers.contains_key("client-metadata"));
+        assert!(get_openai_inference_headers("invalid\r\ntoken", &fingerprint, false).is_err());
+        assert_eq!(get_openai_inference_headers("test-token", &fingerprint, true).unwrap(), get_gemini_cli_headers("test-token", &fingerprint));
+    }
+}

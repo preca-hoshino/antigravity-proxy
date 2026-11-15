@@ -77,6 +77,14 @@ DEBUG 会在终端输出推理接口上下游的 HTTP 请求、响应和流式�
 
 可在 `config.toml` 的 `[features]` 中设置 `sensitive_words = ["示例词"]`。默认空列表表示关闭；修改后重启服务。Antigravity 通道的 OpenAI 和 Gemini 请求会对系统指令中的匹配词进行不区分大小写的确定性 U+034F 混淆，不修改用户消息；Gemini CLI 通道不受影响。相同文本和规则产生相同结果，但不保证缓存命中或规避上游检测，且可能影响模型理解和 token 计数。
 
+### OpenAI 出站协议白名单
+
+OpenAI 的 Antigravity 推理请求使用本地抓包确认的 `2.32.0` User-Agent，仅主动构造 `Authorization`、`Content-Type` 和 `User-Agent`。连接、长度及传输编码由 HTTP 客户端管理；不复制抓包凭据、Cookie、设备标识或遥测，也不透传下游请求头。Gemini CLI 保留独立的既有头部集合，Gemini Native 和账号/配额接口不变。
+
+发送前按协议层级验证 JSON：外层仅允许 project/model/userAgent/requestId/requestType/enabledCreditTypes/request；内层仅允许 contents/systemInstruction/generationConfig/sessionId/safetySettings/tools/toolConfig，并继续检查消息 part、工具声明、Schema 和生成参数。未知控制字段会明确报错且不发送。工具 args、response 和 Schema 的 properties 名称属于业务数据，不做按名字递归删除；这不是敏感内容扫描，提示词和工具结果仍由调用方负责。
+
+保留既有身份前缀、用户文本包裹、关键词配置、safetySettings、toolConfig 及 `enabledCreditTypes: ["GOOGLE_ONE_AI"]` 行为；其中 credits 可能涉及额度使用。未映射的 OpenAI 扩展字段不透传上游。抓包仅验证了 Gemini 请求，不能证明 Claude 行为相同，也不保证请求不可检测或模型能力不变。
+
 ### 命令行工具
 
 ```text
