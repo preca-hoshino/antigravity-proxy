@@ -62,12 +62,12 @@ async fn execute(s: &Server, mut t: Turn, tx: &mpsc::Sender<Event>) -> acp::Resu
     })
     .await
     .map_err(|_| "queue timeout")??;
-    let mut ag = match worker.take() {
-        Some(a) => a,
-        None => timeout(Duration::from_secs(45), acp::Agent::start(&a.home))
-            .await
-            .map_err(|_| "start timeout")??,
-    };
+    let mut ag = timeout(
+        Duration::from_secs(45),
+        acp::Agent::acquire(&mut worker, &a.home),
+    )
+    .await
+    .map_err(|_| "start timeout")??;
     let seconds = s.settings.read().await["timeout"].as_u64().unwrap_or(600);
     let result = tokio::select! {_=tx.closed()=>Err("disconnected"),res=timeout(Duration::from_secs(seconds),ag.run(&mut t,tx))=>res.unwrap_or(Err("generation timeout")).and_then(|r|t.end(r))};
     a.record(s, &result).await;
@@ -222,8 +222,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let p = s.clone();
     tokio::spawn(async move {
-        let _guard = p.control.lock().await;
-        console::refresh(&p, "", false).await
+        {
+            let _guard = p.control.lock().await;
+            console::refresh(&p, "", false).await;
+        }
+        console::supervise(&p).await;
     });
     let r = console::routes()
         .route("/healthz", get(|| async { "ok" }))

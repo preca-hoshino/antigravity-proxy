@@ -65,6 +65,17 @@ fn values(o: &Value) -> Vec<String> {
         .collect()
 }
 impl Agent {
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    pub async fn acquire(slot: &mut Option<Self>, home: &Path) -> Result<Self> {
+        if let Some(mut agent) = slot.take() {
+            if agent.alive() {
+                return Ok(agent);
+            }
+        }
+        Self::start(home).await
+    }
     pub async fn start(home: &Path) -> Result<Self> {
         let mut child = command(home)
             .arg("acp")

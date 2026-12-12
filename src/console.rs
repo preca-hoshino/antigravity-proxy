@@ -171,6 +171,45 @@ impl Account {
         *self.quota.lock().await = json!(buckets);
     }
 }
+// Only restart previously ready accounts. Never probe a pending login in a loop.
+pub async fn supervise(s: &Server) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        for a in s.accounts.read().await.clone() {
+            let Ok(mut slot) = a.worker.try_lock() else {
+                continue;
+            };
+            if a.home.join("disabled").exists()
+                || a.models.lock().await.is_empty()
+                || slot.as_mut().is_some_and(acp::Agent::alive)
+            {
+                continue;
+            }
+            *slot = None;
+            let result = timeout(Duration::from_secs(45), async {
+                let mut ag = acp::Agent::start(&a.home).await?;
+                let models = ag.probe().await?;
+                Ok::<_, &'static str>((ag, models))
+            })
+            .await
+            .unwrap_or(Err("restart timeout"));
+            match result {
+                Ok((ag, models)) => {
+                    *slot = Some(ag);
+                    *a.models.lock().await = models;
+                    s.log("PROXY", &a.id, "ACP 进程已恢复").await;
+                }
+                Err(e) => {
+                    if e == "check agy login" {
+                        a.models.lock().await.clear();
+                    }
+                    *a.last.lock().await = json!({"status":e});
+                    s.log("PROXY", &a.id, e).await;
+                }
+            }
+        }
+    }
+}
 pub async fn refresh(s: &Server, target: &str, quota: bool) {
     let accounts = s.accounts.read().await.clone();
     for a in accounts {
@@ -181,13 +220,16 @@ pub async fn refresh(s: &Server, target: &str, quota: bool) {
             s.log("PROXY", &a.id, "忙碌，跳过刷新").await;
             continue;
         };
-        *a.email.lock().await = a.login_email().await;
+        let email = a.login_email().await;
+        if *a.email.lock().await != email {
+            *w = None;
+            *a.email.lock().await = email;
+        }
         if a.home.join("disabled").exists() {
             continue;
         }
-        *w = None;
         let result = timeout(Duration::from_secs(45), async {
-            let mut ag = acp::Agent::start(&a.home).await?;
+            let mut ag = acp::Agent::acquire(&mut w, &a.home).await?;
             let list = ag.probe().await?;
             *w = Some(ag);
             Ok::<_, &str>(list)
