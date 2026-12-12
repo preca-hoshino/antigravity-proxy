@@ -53,13 +53,46 @@ $('btn-settings').onclick=()=>{
   add(f,'button','保存','btn btn-primary');f.onsubmit=async e=>{e.preventDefault();if(await control('settings',null,{...state.settings,timeout:input.valueAsNumber}))$('dialog').close()};
 };
 $('strategy-selector').onchange=e=>control('settings',null,{...state.settings,strategy:e.target.value});
+const identityName=a=>a.email||a.account;
+const resetDate=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+function resetLabel(value){
+  if(!value)return '';
+  const date=new Date(typeof value==='number'&&value<1e12?value*1000:value);
+  return Number.isNaN(date.getTime())?'':resetDate.format(date);
+}
+function quotaGroups(parent,quotas){
+  const groups=new Map();
+  for(const q of quotas||[]){
+    if(!Number.isFinite(q.left))continue;
+    const group=q.group||'模型配额';
+    if(!groups.has(group))groups.set(group,[]);
+    groups.get(group).push(q);
+  }
+  if(!groups.size)add(parent,'div','暂无配额数据，请刷新账号。','muted');
+  for(const [group,items] of groups){
+    const section=add(parent,'section','','usage-group');
+    add(section,'h3',group);
+    for(const q of items){
+      const used=Math.min(100,Math.max(0,(1-q.left)*100));
+      const label=String(q.name||q.window||'配额').replace(/ Limit Remaining$/i,'').replace(/^Five Hour$/i,'5-Hour');
+      const reset=resetLabel(q.reset);
+      const line=add(section,'div','','usage-line');
+      add(line,'span',label+(reset?' · 重置于 '+reset:''));
+      const value=add(line,'div');add(value,'strong',Math.round(used)+'%');add(value,'span',' 已用');
+      const track=add(section,'div','','usage-track');track.title=used.toFixed(1)+'% 已用';
+      add(track,'div').style.width=used+'%';
+    }
+  }
+}
 function details(a) {
-  const f=modal('账号 · '+a.account);
-  add(f,'p','最近状态：'+(a.last?.status||'待授权')+' · 已计量 '+a.measured+' 轮');
-  add(f,'p','输入 '+fmt(a.measured?a.input:null)+' · 输出 '+fmt(a.measured?a.output:null)+' · 缓存读取 '+fmt(a.reads?a.cached:null)+' · 推理 '+fmt(a.thoughts?a.thought:null));
-  for(const q of a.quota||[])add(f,'p',[q.group,q.name,(q.left*100).toFixed(1)+'%',q.reset].filter(Boolean).join(' · '));
-  add(f,'p',a.models.join(' / ')||'未发现模型','muted');loginHelp(f,a.account);
-  button(f,'从面板移除（保留目录）',async()=>{if(confirm('从管理列表移除 '+a.account+'？')&&await control('remove',a.account))$('dialog').close()});
+  const f=modal(identityName(a));
+  add(f,'div',[a.email?a.account:null,a.disabled?'已停用':a.last?.status||'待授权','已计量 '+a.measured+' 轮'].filter(Boolean).join(' · '),'muted');
+  quotaGroups(f,a.quota);
+  const stats=add(f,'details','','usage-extra');add(stats,'summary','用量与模型 · '+a.models.length+' 个模型');
+  add(stats,'p','输入 '+fmt(a.measured?a.input:null)+' · 输出 '+fmt(a.measured?a.output:null)+' · 缓存读取 '+fmt(a.reads?a.cached:null)+' · 推理 '+fmt(a.thoughts?a.thought:null));
+  add(stats,'p',a.models.join(' / ')||'未发现模型','muted');
+  const manage=add(f,'details','','usage-extra');add(manage,'summary','账号授权与管理');loginHelp(manage,a.account);
+  button(manage,'从面板移除（保留目录）',async()=>{if(confirm('从管理列表移除 '+a.account+'？')&&await control('remove',a.account))$('dialog').close()});
 }
 const bucket=q=>String(q.window||q.name||q.group||'未分类');
 const color=p=>p==null?'muted':p<15?'rose':p<40?'amber':'emerald';
@@ -86,7 +119,7 @@ function metrics(accounts){
     const available=accounts.filter(a=>!a.disabled&&quota(a,key)!=null);
     const p=available.length?available.reduce((n,a)=>n+quota(a,key),0)/available.length:null;
     const body=card(title+' 配额池',pct(p),available.length?available.length+' 个账号 · 平均剩余':'暂无数据',p);
-    if(body)for(const a of accounts){const row=add(body,'div','','pool-mini-row');const n=quota(a,key);add(row,'span',a.account,'pool-mini-name');bar(row,n,'pool-mini-track');add(row,'span',pct(n),'pool-mini-reset')}
+    if(body)for(const a of accounts){const row=add(body,'div','','pool-mini-row');const n=quota(a,key);add(row,'span',identityName(a),'pool-mini-name');bar(row,n,'pool-mini-track');add(row,'span',pct(n),'pool-mini-reset')}
   }
   const ready=accounts.filter(a=>a.models.length&&!a.disabled&&!a.busy).length;
   const body=card('账号健康与模型目录',ready+'/'+accounts.length,new Set(accounts.flatMap(a=>a.models)).size+' 个上游模型',100*ready/(accounts.length||1));
@@ -98,20 +131,20 @@ function metrics(accounts){
 function tables(){
   const rows=$('accounts-table-body'),models=$('models-table-body'),catalog=new Map();rows.replaceChildren();models.replaceChildren();
   for(const a of state.accounts){
-    for(const m of a.models){if(!catalog.has(m))catalog.set(m,[]);catalog.get(m).push(a.account)}
-    if(!a.account.toLowerCase().includes($('find-account').value.toLowerCase()))continue;
+    for(const m of a.models){if(!catalog.has(m))catalog.set(m,[]);catalog.get(m).push(identityName(a))}
+    if(![a.account,a.email].join(' ').toLowerCase().includes($('find-account').value.toLowerCase()))continue;
     const tr=add(rows,'tr','','account-row');const cell=()=>add(tr,'td');
     tr.classList.toggle('is-disabled',a.disabled);tr.onclick=e=>{if(!e.target.closest('button,label,input'))details(a)};
-    const identity=add(cell(),'div','','identity-cell');add(identity,'div',a.account.slice(0,2).toUpperCase(),'avatar');
-    const meta=add(identity,'div','','identity-meta');const name=add(meta,'div',a.account,'identity-email');
+    const identity=add(cell(),'div','','identity-cell');add(identity,'div',identityName(a).slice(0,2).toUpperCase(),'avatar');
+    const meta=add(identity,'div','','identity-meta');const name=add(meta,'div',identityName(a),'identity-email');
     add(name,'span',a.disabled?'已停用':a.busy?'处理中':a.last?.status||'待授权','badge badge-'+(a.disabled?'muted':a.busy?'amber':a.models.length?'emerald':'rose'));
-    add(meta,'div',a.models.length+' 模型 · '+a.requests+' 请求 / '+a.failed+' 失败','identity-id');
+    add(meta,'div',(a.email?a.account+' · ':'')+a.models.length+' 模型 · '+a.requests+' 请求 / '+a.failed+' 失败','identity-id');
     for(let i=0;i<2;i++){
       const key=windows[i],p=quota(a,key);const box=add(cell(),'div','','quota-cell');
       if(p==null){add(box,'span','—','quota-reset');continue}
       const top=add(box,'div','','quota-top');add(top,'span',pct(p),'text-'+color(p));
       const reset=a.quota.find(q=>bucket(q)===key)?.reset;
-      if(reset)add(top,'span',String(reset),'quota-reset');bar(box,p,'quota-track');
+      if(reset)add(top,'span',resetLabel(reset),'quota-reset');bar(box,p,'quota-track');
     }
     cell().textContent=time(a.at);const actions=add(cell(),'div','','actions-cell');
     const toggle=add(actions,'label','','switch');const input=add(toggle,'input');input.type='checkbox';input.checked=!a.disabled;input.disabled=a.busy;input.setAttribute('aria-label','启用 '+a.account);add(toggle,'span','','slider');

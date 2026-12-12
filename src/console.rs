@@ -61,6 +61,7 @@ pub struct Account {
     pub last: Mutex<Value>,
     stats: Mutex<Stats>,
     quota: Mutex<Value>,
+    email: Mutex<Option<String>>,
 }
 impl Account {
     pub fn new(root: &std::path::Path, id: &str) -> acp::Result<Arc<Self>> {
@@ -85,7 +86,17 @@ impl Account {
             last: Mutex::default(),
             stats: Mutex::default(),
             quota: Mutex::default(),
+            email: Mutex::default(),
         }))
+    }
+    async fn login_email(&self) -> Option<String> {
+        let path = self
+            .home
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        let bytes = tokio::fs::read(path).await.ok()?;
+        let login: Value = serde_json::from_slice(&bytes).ok()?;
+        let email = login.get("id_token_email")?.as_str()?.trim();
+        (email.contains('@') && !email.chars().any(char::is_whitespace)).then(|| email.to_owned())
     }
     pub async fn record(&self, s: &Server, result: &acp::Result<Value>) {
         let mut st = self.stats.lock().await;
@@ -170,6 +181,7 @@ pub async fn refresh(s: &Server, target: &str, quota: bool) {
             s.log("PROXY", &a.id, "忙碌，跳过刷新").await;
             continue;
         };
+        *a.email.lock().await = a.login_email().await;
         if a.home.join("disabled").exists() {
             continue;
         }
@@ -203,7 +215,7 @@ async fn status(s: &Server) -> Value {
     let mut rows = vec![];
     for a in s.accounts.read().await.clone() {
         let st = a.stats.lock().await;
-        rows.push(json!({"account":a.id,"busy":a.worker.try_lock().is_err(),"disabled":a.home.join("disabled").exists(),"models":a.models.lock().await.clone(),"last":a.last.lock().await.clone(),"quota":a.quota.lock().await.clone(),"requests":st.requests,"failed":st.failed,"at":st.at,"measured":st.measured,"input":st.input,"output":st.output,"cached":st.cached,"thought":st.thought,"reads":st.reads,"thoughts":st.thoughts}));
+        rows.push(json!({"account":a.id,"email":a.email.lock().await.clone(),"busy":a.worker.try_lock().is_err(),"disabled":a.home.join("disabled").exists(),"models":a.models.lock().await.clone(),"last":a.last.lock().await.clone(),"quota":a.quota.lock().await.clone(),"requests":st.requests,"failed":st.failed,"at":st.at,"measured":st.measured,"input":st.input,"output":st.output,"cached":st.cached,"thought":st.thought,"reads":st.reads,"thoughts":st.thoughts}));
     }
     json!({"accounts":rows,"settings":s.settings.read().await.clone(),"logs":s.logs.lock().await.clone(),"version":env!("CARGO_PKG_VERSION")})
 }
