@@ -131,7 +131,12 @@ function metrics(accounts){
 function tables(){
   const rows=$('accounts-table-body'),models=$('models-table-body'),catalog=new Map();rows.replaceChildren();models.replaceChildren();
   for(const a of state.accounts){
-    for(const m of a.models){if(!catalog.has(m))catalog.set(m,[]);catalog.get(m).push(identityName(a))}
+    for(const m of a.models){if(!catalog.has(m))catalog.set(m,[]);const tiers=a.reasoning_levels?.[m];
+      const label=tiers?.length?tiers.join(', '):'未报告';
+      const groups=catalog.get(m);
+      let group=groups.find(g=>g.label===label);
+      if(!group){group={label,ids:[]};groups.push(group)}
+      group.ids.push(identityName(a))}
     if(![a.account,a.email].join(' ').toLowerCase().includes($('find-account').value.toLowerCase()))continue;
     const tr=add(rows,'tr','','account-row');const cell=()=>add(tr,'td');
     tr.classList.toggle('is-disabled',a.disabled);tr.onclick=e=>{if(!e.target.closest('button,label,input'))details(a)};
@@ -153,9 +158,13 @@ function tables(){
     button(actions,'详情',()=>details(a));
   }
   $('stat-models-count').textContent=catalog.size;
-  for(const [model,ids] of catalog){if(!model.toLowerCase().includes($('find-model').value.toLowerCase()))continue;
-    const tr=add(models,'tr');add(tr,'td',model);add(tr,'td',ids.join(', '));button(add(tr,'td'),'复制 ID',()=>copy(model))}
-  for(const body of [rows,models])if(!body.children.length)add(add(body,'tr'),'td','暂无匹配数据 · 请检查账号授权或刷新目录','empty-cell').colSpan=body===rows?5:3;
+  for(const [model,groups] of catalog){if(!model.toLowerCase().includes($('find-model').value.toLowerCase()))continue;
+    for(const {label,ids} of groups){
+      const tr=add(models,'tr');add(tr,'td',model);add(tr,'td',label);add(tr,'td',ids.join(', '));
+      button(add(tr,'td'),'复制 ID',()=>copy(model));
+    }
+  }
+  for(const body of [rows,models])if(!body.children.length)add(add(body,'tr'),'td','暂无匹配数据 · 请检查账号授权或刷新目录','empty-cell').colSpan=body===rows?5:4;
 }
 function logs(){
   const out=$('logs-content'),follow=out.scrollHeight-out.clientHeight-out.scrollTop<30;

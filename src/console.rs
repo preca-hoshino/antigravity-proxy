@@ -61,6 +61,7 @@ pub struct Account {
     pub last: Mutex<Value>,
     stats: Mutex<Stats>,
     quota: Mutex<Value>,
+    levels: Mutex<Value>,
     email: Mutex<Option<String>>,
 }
 impl Account {
@@ -86,6 +87,7 @@ impl Account {
             last: Mutex::default(),
             stats: Mutex::default(),
             quota: Mutex::default(),
+            levels: Mutex::default(),
             email: Mutex::default(),
         }))
     }
@@ -194,7 +196,8 @@ pub async fn supervise(s: &Server) {
             .await
             .unwrap_or(Err("restart timeout"));
             match result {
-                Ok((ag, models)) => {
+                Ok((ag, (models, levels))) => {
+                    *a.levels.lock().await = levels;
                     *slot = Some(ag);
                     *a.models.lock().await = models;
                     s.log("PROXY", &a.id, "ACP 进程已恢复").await;
@@ -237,7 +240,8 @@ pub async fn refresh(s: &Server, target: &str, quota: bool) {
         .await
         .unwrap_or(Err("probe timeout"));
         let msg = match result {
-            Ok(list) => {
+            Ok((list, levels)) => {
+                *a.levels.lock().await = levels;
                 *a.models.lock().await = list;
                 "ready"
             }
@@ -257,7 +261,7 @@ async fn status(s: &Server) -> Value {
     let mut rows = vec![];
     for a in s.accounts.read().await.clone() {
         let st = a.stats.lock().await;
-        rows.push(json!({"account":a.id,"email":a.email.lock().await.clone(),"busy":a.worker.try_lock().is_err(),"disabled":a.home.join("disabled").exists(),"models":a.models.lock().await.clone(),"last":a.last.lock().await.clone(),"quota":a.quota.lock().await.clone(),"requests":st.requests,"failed":st.failed,"at":st.at,"measured":st.measured,"input":st.input,"output":st.output,"cached":st.cached,"thought":st.thought,"reads":st.reads,"thoughts":st.thoughts}));
+        rows.push(json!({"account":a.id,"email":a.email.lock().await.clone(),"busy":a.worker.try_lock().is_err(),"disabled":a.home.join("disabled").exists(),"models":a.models.lock().await.clone(),"reasoning_levels":a.levels.lock().await.clone(),"last":a.last.lock().await.clone(),"quota":a.quota.lock().await.clone(),"requests":st.requests,"failed":st.failed,"at":st.at,"measured":st.measured,"input":st.input,"output":st.output,"cached":st.cached,"thought":st.thought,"reads":st.reads,"thoughts":st.thoughts}));
     }
     json!({"accounts":rows,"settings":s.settings.read().await.clone(),"logs":s.logs.lock().await.clone(),"version":env!("CARGO_PKG_VERSION")})
 }

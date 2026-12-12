@@ -183,14 +183,37 @@ impl Agent {
             .into();
         Ok(s)
     }
-    pub async fn probe(&mut self) -> Result<Vec<String>> {
+    pub async fn probe(&mut self) -> Result<(Vec<String>, Value)> {
         let s = self.open("").await?;
-        let list = values(option(&s, "model").ok_or("no model options")?);
+        let model = option(&s, "model").ok_or("no model options")?;
+        let list = values(model);
+        let mut levels = json!({});
+        // Query the initial selection before changing the session's model.
+        for id in &list {
+            if model["currentValue"] == *id {
+                levels[id.as_str()] = json!(option(&s, "thought_level").map(values));
+            }
+        }
+        for id in &list {
+            if model["currentValue"] == *id {
+                continue;
+            }
+            let params = json!({"sessionId":self.sid,"configId":model["id"],"value":id});
+            if let Ok(reply) = self.rpc("session/set_config_option", params, None).await {
+                if option(&reply, "model")
+                    .and_then(|m| m["currentValue"].as_str())
+                    .is_some_and(|current| current != id)
+                {
+                    continue;
+                }
+                levels[id.as_str()] = json!(option(&reply, "thought_level").map(values));
+            }
+        }
         self.close().await?;
         if list.is_empty() {
             return Err("empty model list");
         }
-        Ok(list)
+        Ok((list, levels))
     }
     pub async fn close(&mut self) -> Result<()> {
         self.rpc("session/close", json!({"sessionId":self.sid}), None)
