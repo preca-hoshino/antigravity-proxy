@@ -61,14 +61,38 @@ function details(a) {
   add(f,'p',a.models.join(' / ')||'未发现模型','muted');loginHelp(f,a.account);
   button(f,'从面板移除（保留目录）',async()=>{if(confirm('从管理列表移除 '+a.account+'？')&&await control('remove',a.account))$('dialog').close()});
 }
+const bucket=q=>String(q.window||q.name||q.group||'未分类');
+const color=p=>p==null?'muted':p<15?'rose':p<40?'amber':'emerald';
+const pct=p=>p==null?'—':Math.round(p)+'%';
+function bar(parent,p,cls){
+  add(add(parent,'div','',cls),'div','','pool-bar-fill bg-'+color(p)).style.width=Math.min(100,Math.max(0,p||0))+'%';
+}
+function quota(a,key){
+  const rows=(a.quota||[]).filter(q=>bucket(q)===key);
+  return rows.length?100*rows.reduce((n,q)=>n+q.left,0)/rows.length:null;
+}
+let windows=[];
 function metrics(accounts){
   const grid=$('pool-grid');grid.replaceChildren();
-  for(const [key,label,count] of [['requests','请求次数'],['input','输入 Token','measured'],['output','输出 Token','measured'],['cached','缓存读取','reads'],['thought','推理 Token','thoughts']]){
-    const card=add(grid,'article','','pool-card'); add(card,'div',label,'pool-card-label');
-    const sum=k=>accounts.reduce((n,a)=>n+a[k],0);
-    add(card,'div',fmt(count&&!sum(count)?null:sum(key)),'pool-card-value');
-    add(card,'div',count?'已报告 '+sum(count)+' 轮':'失败 '+sum('failed')+' 次','pool-card-sub');
-    if(expanded)for(const a of accounts)add(card,'div',a.account+' · '+fmt(count&&!a[count]?null:a[key]),'pool-card-details');
+  windows=[...new Set(accounts.flatMap(a=>(a.quota||[]).map(bucket)))].slice(0,2);
+  function card(label,value,sub,p){
+    const box=add(grid,'div','','pool-card');const top=add(box,'div','','pool-card-top');
+    top.onclick=()=>$('btn-toggle-all-metrics').click();add(top,'div',label,'pool-card-label');
+    const row=add(top,'div','','pool-card-value-row');add(row,'span',value,'pool-card-value text-'+color(p));add(row,'span',sub,'pool-card-sub');
+    bar(box,p,'pool-bar-track');return expanded?add(box,'div','','pool-card-details'):null;
+  }
+  for(let i=0;i<2;i++){
+    const key=windows[i],title=key||['短周期','长周期'][i];$('window'+i).textContent=title+' 剩余';
+    const available=accounts.filter(a=>!a.disabled&&quota(a,key)!=null);
+    const p=available.length?available.reduce((n,a)=>n+quota(a,key),0)/available.length:null;
+    const body=card(title+' 配额池',pct(p),available.length?available.length+' 个账号 · 平均剩余':'暂无数据',p);
+    if(body)for(const a of accounts){const row=add(body,'div','','pool-mini-row');const n=quota(a,key);add(row,'span',a.account,'pool-mini-name');bar(row,n,'pool-mini-track');add(row,'span',pct(n),'pool-mini-reset')}
+  }
+  const ready=accounts.filter(a=>a.models.length&&!a.disabled&&!a.busy).length;
+  const body=card('账号健康与模型目录',ready+'/'+accounts.length,new Set(accounts.flatMap(a=>a.models)).size+' 个上游模型',100*ready/(accounts.length||1));
+  const sum=k=>accounts.reduce((n,a)=>n+a[k],0);
+  if(body)for(const [k,label,n] of [['requests','请求'],['failed','失败'],['input','输入','measured'],['output','输出','measured'],['cached','缓存读取','reads'],['thought','推理','thoughts']]){
+    const row=add(body,'div','','kv-item');add(row,'span',label,'kv-key');add(row,'span',fmt(n&&!sum(n)?null:sum(k)),'kv-val');
   }
 }
 function tables(){
@@ -77,18 +101,28 @@ function tables(){
     for(const m of a.models){if(!catalog.has(m))catalog.set(m,[]);catalog.get(m).push(a.account)}
     if(!a.account.toLowerCase().includes($('find-account').value.toLowerCase()))continue;
     const tr=add(rows,'tr','','account-row');const cell=()=>add(tr,'td');
-    button(cell(),a.account,()=>details(a));const ready=a.models.length>0;
-    add(cell(),'span',a.disabled?'已停用':a.busy?'处理中':a.last?.status||'待授权','badge badge-'+(a.disabled?'muted':a.busy?'amber':ready?'emerald':'rose'));
-    const quota=cell(); if(!a.quota?.length)quota.textContent='—';
-    for(const q of a.quota||[]){const label=add(quota,'div',[q.group,q.name,Math.round(q.left*100)+'%'].filter(Boolean).join(' · '));label.title=String(q.reset||'');const bar=add(quota,'div','','pool-bar-track');add(bar,'div','','pool-bar-fill').style.cssText='background:var(--emerald);width:'+Math.min(100,Math.max(0,q.left*100))+'%'}
-    cell().textContent=a.requests+' / '+a.failed;cell().textContent=time(a.at);const actions=cell();
-    button(actions,'详情',()=>details(a));button(actions,'刷新',()=>control('refresh',a.account)).disabled=a.disabled||a.busy;
-    button(actions,a.disabled?'启用':'停用',()=>control(a.disabled?'enable':'disable',a.account)).disabled=a.busy;
+    tr.classList.toggle('is-disabled',a.disabled);tr.onclick=e=>{if(!e.target.closest('button,label,input'))details(a)};
+    const identity=add(cell(),'div','','identity-cell');add(identity,'div',a.account.slice(0,2).toUpperCase(),'avatar');
+    const meta=add(identity,'div','','identity-meta');const name=add(meta,'div',a.account,'identity-email');
+    add(name,'span',a.disabled?'已停用':a.busy?'处理中':a.last?.status||'待授权','badge badge-'+(a.disabled?'muted':a.busy?'amber':a.models.length?'emerald':'rose'));
+    add(meta,'div',a.models.length+' 模型 · '+a.requests+' 请求 / '+a.failed+' 失败','identity-id');
+    for(let i=0;i<2;i++){
+      const key=windows[i],p=quota(a,key);const box=add(cell(),'div','','quota-cell');
+      if(p==null){add(box,'span','—','quota-reset');continue}
+      const top=add(box,'div','','quota-top');add(top,'span',pct(p),'text-'+color(p));
+      const reset=a.quota.find(q=>bucket(q)===key)?.reset;
+      if(reset)add(top,'span',String(reset),'quota-reset');bar(box,p,'quota-track');
+    }
+    cell().textContent=time(a.at);const actions=add(cell(),'div','','actions-cell');
+    const toggle=add(actions,'label','','switch');const input=add(toggle,'input');input.type='checkbox';input.checked=!a.disabled;input.disabled=a.busy;input.setAttribute('aria-label','启用 '+a.account);add(toggle,'span','','slider');
+    input.onchange=async()=>{input.disabled=true;if(!await control(a.disabled?'enable':'disable',a.account))tables()};
+    button(actions,'↻',()=>control('refresh',a.account)).disabled=a.disabled||a.busy;
+    button(actions,'详情',()=>details(a));
   }
   $('stat-models-count').textContent=catalog.size;
   for(const [model,ids] of catalog){if(!model.toLowerCase().includes($('find-model').value.toLowerCase()))continue;
     const tr=add(models,'tr');add(tr,'td',model);add(tr,'td',ids.join(', '));button(add(tr,'td'),'复制 ID',()=>copy(model))}
-  for(const body of [rows,models])if(!body.children.length)add(add(body,'tr'),'td','暂无匹配数据 · 请检查账号授权或刷新目录','empty-cell').colSpan=6;
+  for(const body of [rows,models])if(!body.children.length)add(add(body,'tr'),'td','暂无匹配数据 · 请检查账号授权或刷新目录','empty-cell').colSpan=body===rows?5:3;
 }
 function logs(){
   const out=$('logs-content'),follow=out.scrollHeight-out.clientHeight-out.scrollTop<30;

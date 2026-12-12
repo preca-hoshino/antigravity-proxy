@@ -4,7 +4,7 @@
 
 ## 构建与发布
 
-.github/workflows/ci-release.yml 在 master 推送、PR 或手动触发时检查 Rust 和 Compose，构建 Windows x64/ARM64 产物。仅 master 非 PR 且仓库变量 ENABLE_IMAGE_PUBLISH=true 才发布 GHCR linux/amd64、linux/arm64 和 GitHub Release。需允许 Actions 写入 packages 与 contents。Dockerfile 使用 scripts/install-agy.sh 固定 agy 1.5.30 并校验两种架构的 SHA-512；公开发布前先确认 CLI 再分发许可、目标架构及归档内容。升级时同步更换下载地址与校验值。不要部署 latest。
+.github/workflows/ci-release.yml 在 master 推送、PR 或手动触发时检查 Rust 和 Compose，构建 Windows x64/ARM64、Linux x64 (musl)/ARM64 (GNU) 独立程序，以及原生 amd64/arm64 容器并检查 CLI、健康、Web UI 和鉴权。独立程序需另装 agy。仅 master 非 PR 且仓库变量 ENABLE_IMAGE_PUBLISH=true 才发布 GHCR linux/amd64、linux/arm64 和 GitHub Release。需允许 Actions 写入 packages 与 contents。Dockerfile 使用 scripts/install-agy.sh 固定 agy 1.5.30 并校验两种架构的 SHA-512；公开发布前先确认 CLI 再分发许可、目标架构及归档内容。升级时同步更换下载地址与校验值。不要部署 latest。
 
 ## 首次安装（人工）
 

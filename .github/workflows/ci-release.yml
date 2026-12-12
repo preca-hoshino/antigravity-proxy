@@ -25,69 +25,154 @@ jobs:
           AG_API_KEY: placeholder-api-value
           AG_WEB_PASSWORD: placeholder-console-value
 
-  windows:
+  build:
+    name: Build (${{ matrix.name }})
     needs: check
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: antigravity-proxy.exe
+            artifact_name: antigravity-proxy-windows-x64.exe
+          - name: windows-arm64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            bin_name: antigravity-proxy.exe
+            artifact_name: antigravity-proxy-windows-arm64.exe
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin_name: antigravity-proxy
+            artifact_name: antigravity-proxy-linux-x64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin_name: antigravity-proxy
+            artifact_name: antigravity-proxy-linux-arm64
+
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: |
-          cargo build --locked --release --target ${{ matrix.target }}
-          Copy-Item target/${{ matrix.target }}/release/antigravity-proxy.exe antigravity-proxy-${{ matrix.target }}.exe
+      - if: matrix.name == 'linux-x64'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - shell: bash
+        run: cp target/${{ matrix.target }}/release/${{ matrix.bin_name }} ${{ matrix.artifact_name }}
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-${{ matrix.target }}
-          path: antigravity-proxy-*.exe
+          name: binary-${{ matrix.name }}
+          path: ${{ matrix.artifact_name }}
           if-no-files-found: error
 
-  publish:
-    needs: windows
+  docker-build-test:
+    name: Docker Build & Test (${{ matrix.arch }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, os: ubuntu-latest}
+          - {arch: arm64, os: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: antigravity-proxy:test-${{ matrix.arch }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+      - name: Verify CLI, health, UI and authentication
+        run: |
+          image=antigravity-proxy:test-${{ matrix.arch }}
+          docker run --rm --network none --entrypoint agy "$image" acp --help
+          docker run -d --name smoke --read-only --tmpfs /tmp --tmpfs /data:uid=65532,gid=65532 \
+            -e AG_API_KEY=placeholder-api-value -e AG_WEB_PASSWORD=placeholder-console-value \
+            -p 127.0.0.1:8317:8317 "$image"
+          curl -fsS --retry 6 --retry-connrefused http://127.0.0.1:8317/healthz | grep -qx ok
+          curl -fsS http://127.0.0.1:8317/ | grep 'Antigravity Proxy'
+          curl -fsS http://127.0.0.1:8317/js/app.js -o app.js
+          node --check app.js
+          test "$(curl -so /dev/null -w '%{http_code}' http://127.0.0.1:8317/api/sse)" = 401
+          docker save "$image" | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && vars.ENABLE_IMAGE_PUBLISH == 'true'
+        with:
+          name: docker-${{ matrix.arch }}
+          path: image.tar.gz
+          retention-days: 1
+
+  docker-publish:
+    name: Publish Multi-Arch Docker Image
+    needs: [build, docker-build-test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && vars.ENABLE_IMAGE_PUBLISH == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       packages: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      image: ${{ steps.release.outputs.image }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: windows-*
-          merge-multiple: true
-          path: dist
+          pattern: docker-*
+          path: images
       - id: release
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           echo "tag=v${version}-b${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:6}" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        id: build
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ steps.release.outputs.image }}:${{ steps.release.outputs.tag }}
-            ${{ steps.release.outputs.image }}:latest
-          labels: org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Assemble tested images
+        env:
           TAG: ${{ steps.release.outputs.tag }}
           IMAGE: ${{ steps.release.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          sha256sum dist/*.exe > dist/SHA256SUMS
-          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --notes "${IMAGE}:${TAG} (${DIGEST})"
+          for arch in amd64 arm64; do
+            docker load -i "images/docker-$arch/image.tar.gz"
+            docker tag "antigravity-proxy:test-$arch" "$IMAGE:$TAG-$arch"
+            docker push "$IMAGE:$TAG-$arch"
+          done
+          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:latest" "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+          docker buildx imagetools inspect "$IMAGE:$TAG" > manifest.txt
+          grep 'linux/amd64' manifest.txt
+          grep 'linux/arm64' manifest.txt
+
+  publish:
+    name: Publish Release
+    needs: docker-publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.docker-publish.outputs.tag }}
+          IMAGE: ${{ needs.docker-publish.outputs.image }}
+        run: |
+          cp compose.yaml dist/
+          (cd dist && sha256sum antigravity-proxy-* compose.yaml > SHA256SUMS)
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --notes "Docker: $IMAGE:$TAG · Windows x64/ARM64 · Linux x64 (musl)/ARM64. Standalone binaries require agy."

@@ -141,7 +141,7 @@ impl Account {
                 {
                     for b in g["buckets"].as_array().into_iter().flatten() {
                         if let Some(left) = b["remaining_fraction"].as_f64() {
-                            buckets.push(json!({"group":g["name"],"name":b["name"],"left":left,"reset":b["reset_time"]}))
+                            buckets.push(json!({"group":g["name"],"name":b["name"],"window":b["window"],"left":left,"reset":b["reset_time"]}))
                         }
                     }
                 }

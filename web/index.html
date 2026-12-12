@@ -88,7 +88,7 @@
             <button class="tab-btn active" data-view="accounts">账号</button>
             <button class="tab-btn" data-view="models">上游模型 (<span id="stat-models-count">0</span>)</button>
           </div>
-          <button id="btn-toggle-all-metrics" class="btn-link">Expand Metrics</button>
+          <button id="btn-toggle-all-metrics" class="btn-link">展开指标</button>
         </div>
         <div id="pool-grid" class="pool-grid"></div>
       </div>
@@ -116,7 +116,7 @@
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>账号</th><th>状态</th><th>配额 · 剩余</th><th>请求 / 失败</th><th>最后活动</th><th>操作</th></tr>
+                  <th>账号</th><th id="window0">短周期剩余</th><th id="window1">长周期剩余</th><th>最后活动</th><th class="text-right">操作</th></tr>
               </thead>
               <tbody id="accounts-table-body">
                 <tr><td colspan="5" class="empty-cell">// Waiting for accounts...</td></tr>
