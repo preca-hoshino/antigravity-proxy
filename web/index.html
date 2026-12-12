@@ -1,19 +1,183 @@
-<!doctype html><html lang="zh-CN"><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Proxy · 控制台</title>
-<style>
-:root{color-scheme:light;--page:#fafafa;--card:white;--text:#18181b;--muted:#71717a;--border:#e4e4e7;--green:#047857}html.dark{color-scheme:dark;--page:#0a0a0a;--card:#101011;--text:#fafafa;--muted:#a1a1aa;--border:#29292d;--green:#34d399}*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);font:14px/1.6 system-ui}header{background:var(--card);border-bottom:1px solid var(--border)}nav,main{max-width:1120px;margin:auto;padding:18px 24px}nav,section{display:flex;align-items:center;gap:10px;flex-wrap:wrap}b,h2{margin-right:auto}h2{font-size:17px}strong{font-size:24px;display:block}section article{flex:1;min-width:145px}article,form,details{border:1px solid var(--border);background:var(--card);border-radius:12px;padding:20px;box-shadow:0 1px 3px #00000008}button,input{border-radius:7px;background:var(--card);color:inherit;border:1px solid var(--border);padding:9px 14px}button,summary{cursor:pointer}button:hover{border-color:var(--muted)}button.primary{background:var(--text);color:var(--page)}form{max-width:410px;margin:10vh auto}form input,form button{width:100%;margin:6px 0}.ok{color:var(--green)}small,p,th{color:var(--muted)}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13px}th,td{padding:13px;text-align:left;border-bottom:1px solid var(--border)}td,code,strong{font-family:ui-monospace,monospace}#list{overflow:auto;padding:4px}details{margin-top:20px;overflow-wrap:anywhere}#models{display:flex;gap:8px;flex-wrap:wrap}#notice{color:#dc5454}
-</style><header><nav><b>◬　Antigravity Proxy　<small id="ver">ACP</small></b><span id="state"></span><button id="theme">◐ 主题</button><button id="logout" hidden>退出</button></nav></header><main><form id="login"><h2>登录控制台</h2><p>输入管理密码，非 API Key。</p><input type="password" required autocomplete="current-password" placeholder="管理密码"><button class="primary">登录</button></form><p id="notice" role=alert></p>
-<div id="dashboard" hidden><section><h2>运行概览</h2><button id="probe">重新探测空闲账号</button></section><section id="cards"></section><h2>账号 · 最近一轮</h2><article id="list"><table><thead><tr><th>账号</th><th>状态</th><th>模型</th><th>输入</th><th>输出</th><th>缓存读取</th><th>推理</th></tr></thead><tbody></tbody></table></article><h2>可用模型　<small>点击复制 ID</small></h2><div id="models"></div><details><summary>连接与账号授权</summary><p>OpenAI Base URL：<code id="url"></code></p>在服务器部署目录运行 <code>docker compose exec antigravity-proxy antigravity-proxy login default</code>，完成后重新探测。— 表示未报告，不等于 0。</details></div></main>
-<script>
-const el=id=>document.getElementById(id);let headers;
-el('url').textContent=location.origin+'/v1';el('theme').onclick=()=>document.documentElement.classList.toggle('dark');el('logout').onclick=()=>location.reload();
-function add(parent,tag,text){const item=document.createElement(tag);item.textContent=text;parent.append(item);return item}
-function render({accounts,version}){
- for(const k of ['dashboard','logout'])el(k).hidden=false;el('login').hidden=true;el('ver').textContent='v'+version;el('state').textContent='● 已连接';el('state').className='ok';
- const models=[...new Set(accounts.flatMap(a=>a.models))];const cards=el('cards');cards.replaceChildren();
- for(const [key,n] of [['账号',accounts.length],['已发现模型的账号',accounts.filter(a=>a.models.length).length],['处理中',accounts.filter(a=>a.busy).length],['可用模型',models.length]])add(add(cards,'article',key),'strong',n);
- const body=document.querySelector('tbody');body.replaceChildren();for(const a of accounts){const tr=add(body,'tr',''),u=a.last?.usage;for(const x of [a.account,a.busy?'处理中':a.last?.status,a.models.length,u?.prompt_tokens,u?.completion_tokens,u?.prompt_tokens_details?.cached_tokens,u?.completion_tokens_details?.reasoning_tokens])add(tr,'td',x??'—')}
- el('models').replaceChildren();for(const m of models)add(el('models'),'button',m).onclick=async()=>{try{await navigator.clipboard.writeText(m);el('notice').textContent='已复制 '+m}catch{el('notice').textContent=m}};
-}
-el('probe').onclick=async e=>{e.target.disabled=true;try{let r=await fetch('/api/refresh',{headers,method:'POST'});if(!r.ok)throw Error();render(await r.json())}catch{el('notice').textContent='探测失败'}finally{e.target.disabled=false}};
-el('login').onsubmit=async e=>{e.preventDefault();headers={Authorization:'Bearer '+e.target.elements[0].value};e.target.reset();el('notice').textContent='';try{let r=await fetch('/api/sse',{headers});if(!r.ok)throw Error('登录失败');let pending='';for await(const part of r.body.pipeThrough(new TextDecoderStream())){pending+=part;let frames=pending.split('\n\n');pending=frames.pop();for(let f of frames)if(f.startsWith('data: '))render(JSON.parse(f.slice(6)))}throw Error('连接断开')}catch(err){el('state').textContent='未连接';el('state').className='';el('notice').textContent=err.message+'，请重新登录。';el('login').hidden=false;el('dashboard').hidden=true}};
-</script></html>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Antigravity Proxy Console</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Login View -->
+  <section id="login-view" class="login-view">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-badge">A</div>
+        <div>
+          <h1 class="login-title">Antigravity Proxy</h1>
+          <p class="login-subtitle">Management Console // Authentication Required</p>
+        </div>
+      </div>
+      <form id="login-form" class="login-form">
+        <label class="field-label" for="login-password">Web 管理密码</label>
+        <div class="password-wrap">
+          <input id="login-password" type="password" class="input" placeholder="输入管理密码" autocomplete="current-password" required>
+          <button type="button" id="toggle-login-visibility" class="btn-icon" title="Show/Hide Password">👁</button>
+        </div>
+        <div id="login-error" class="form-error hidden"></div>
+        <button type="submit" id="login-submit" class="btn btn-primary btn-full">登录</button>
+      </form>
+      <div class="login-footer">
+        <span id="login-auth-hint">Protected by server credentials</span>
+        <span id="login-version">v1.0.0</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="header">
+      <div class="header-inner">
+        <div class="header-left">
+          <div class="brand-badge">A</div>
+          <h1 class="brand-title">Antigravity Proxy</h1>
+          <span id="app-version" class="badge badge-muted">v1.0.0</span>
+          <span id="app-transport" class="badge badge-emerald">ACP</span>
+          <span id="loopback-badge" class="badge badge-amber hidden" title="No api_key or web_password configured">LOCAL OPEN</span>
+        </div>
+
+        <div class="header-right">
+          <div class="status-pill" title="Ready / Total Accounts">
+            <span class="pulse-dot"></span>
+            <span><strong id="stat-ready-accounts">0</strong>/<span id="stat-total-accounts">0</span> ready</span>
+          </div>
+
+          <div class="divider-v"></div>
+
+          <label class="select-wrap" title="Account Rotation Strategy">
+            <select id="strategy-selector" class="select-inline">
+              <option value="round_robin">策略：轮询</option>
+              <option value="priority">策略：优先级</option>
+            </select>
+          </label>
+
+          <button id="btn-refresh-all" class="btn btn-ghost btn-sm" title="刷新模型及配额">
+            <span class="icon-spin-target">↻</span>
+            <span class="hide-sm">刷新</span>
+          </button>
+
+          <button id="btn-theme" class="btn-icon" title="Cycle Theme (System / Light / Dark)">◐</button>
+          <button id="btn-settings" class="btn-icon" title="Configuration">⚙</button>
+
+          <button id="btn-add-account" class="btn btn-outline btn-sm">
+            <span class="text-emerald">+</span>
+            <span>添加账号</span>
+          </button>
+
+          <button id="btn-logout" class="btn btn-ghost btn-sm" title="Sign Out">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Metrics Summary Strip -->
+    <section class="metrics-strip">
+      <div class="container">
+        <div class="metrics-toolbar">
+          <div class="view-tabs">
+            <button class="tab-btn active" data-view="accounts">账号</button>
+            <button class="tab-btn" data-view="models">上游模型 (<span id="stat-models-count">0</span>)</button>
+          </div>
+          <button id="btn-toggle-all-metrics" class="btn-link">Expand Metrics</button>
+        </div>
+        <div id="pool-grid" class="pool-grid"></div>
+      </div>
+    </section>
+
+    <!-- Main Scrollable Content -->
+    <main class="main-content">
+      <div class="container">
+        <!-- Accounts View -->
+        <section id="view-accounts">
+          <div class="section-header">
+            <div class="section-title-group">
+              <h2 class="section-title">账号管理 <span class="section-comment">// 状态与配额</span></h2>
+            </div>
+            <div class="section-actions">
+              <input class="input search" id="find-account" placeholder="搜索账号">
+              <div class="live-indicator">
+                <span class="dot-emerald"></span>
+                <span id="last-updated">--:--:--</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>账号</th><th>状态</th><th>配额 · 剩余</th><th>请求 / 失败</th><th>最后活动</th><th>操作</th></tr>
+              </thead>
+              <tbody id="accounts-table-body">
+                <tr><td colspan="5" class="empty-cell">// Waiting for accounts...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Upstream Models View -->
+        <section id="view-models" class="hidden">
+          <div class="section-header">
+            <div class="section-title-group">
+              <h2 class="section-title">可用模型 <span class="section-comment">// 合并目录</span></h2>
+            </div>
+            <div class="section-actions">
+              <input class="input search" id="find-model" placeholder="搜索模型"><button id="btn-refresh-models" class="btn btn-outline btn-xs">↻ 刷新目录</button>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>模型 ID</th><th>可用账号</th><th>操作</th></tr>
+              </thead>
+              <tbody id="models-table-body">
+                <tr><td colspan="6" class="empty-cell">// No cached model catalog yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Bottom Live Console -->
+    <section id="logs-panel" class="logs-panel">
+      <div id="logs-resizer" class="logs-resizer" title="Drag to resize"></div>
+      <div class="logs-header">
+        <div class="logs-header-left">
+          <span class="text-emerald font-bold">&gt;_</span>
+          <span class="logs-title">实时日志</span>
+          <div class="log-filters" id="log-filters">
+            <button class="filter-chip active" data-filter="ALL">ALL</button>
+            <button class="filter-chip" data-filter="METRICS">METRICS</button>
+            <button class="filter-chip" data-filter="QUOTA">QUOTA</button>
+            <button class="filter-chip" data-filter="PROXY">PROXY</button>
+            <button class="filter-chip" data-filter="AUTH">AUTH</button>
+          </div>
+        </div>
+        <div class="logs-header-right">
+          <button id="btn-logs-bottom" class="btn btn-ghost btn-xs hidden">↓ Bottom</button>
+          <button id="btn-logs-clear" class="btn btn-ghost btn-xs">清空</button>
+          <button id="btn-logs-toggle" class="btn-icon btn-xs" title="Collapse/Expand">▾</button>
+        </div>
+      </div>
+      <div id="logs-content" class="logs-content"></div>
+    </section>
+  </div>
+  <dialog class="modal modal-md" id="dialog">
+    <div class="modal-header"><h2 class="modal-title" id="title"></h2><button class="btn-icon" id="close" aria-label="关闭">×</button></div>
+    <form class="modal-body" id="form"></form>
+  </dialog>
+  <script src="/js/app.js"></script>
+</body></html>

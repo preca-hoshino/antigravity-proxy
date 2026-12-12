@@ -5,5 +5,9 @@
 !src/*.rs
 !web/
 !web/index.html
+!web/css/
+!web/css/styles.css
+!web/js/
+!web/js/app.js
 !scripts/
 !scripts/install-agy.sh

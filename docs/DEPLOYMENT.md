@@ -1,6 +1,6 @@
 # JP-HND-01 部署手册
 
-以下是供运维审批后执行的步骤，并非部署记录。禁止直接替换 codex-proxy。部署目录 /docker/antigravity-proxy，容器 antigravity-proxy，端口 127.0.0.1:8317，与 codex-proxy 仅共享外部网络 1panel-network。该网络上的其他容器能直连服务；仅加入可信网络。
+以下是供运维审批后执行的步骤，并非部署记录。禁止直接替换 codex-proxy。部署目录 /docker/antigravity-proxy，容器 antigravity-proxy，公网 IPv4 端口 0.0.0.0:8317（HTTP 明文；登录请走 TLS 或 SSH 隧道），与 codex-proxy 仅共享外部网络 1panel-network。该网络上的其他容器能直连服务；仅加入可信网络。
 
 ## 构建与发布
 
@@ -28,7 +28,7 @@ docker compose pull
 
 ## 后续更新与回滚
 
-- 在 GitHub production 环境设置必需审核人和仅 master 的部署规则。配置 DEPLOY_HOST、DEPLOY_PORT（默认 22）、DEPLOY_USER、DEPLOY_SSH_KEY、DEPLOY_KNOWN_HOSTS（可信渠道核对的完整 known_hosts 条目）。当前工作流使用直连，不继承其他仓库 Secrets 或跳板机配置。
+- 在 GitHub production 环境设置必需审核人和仅 master 的部署规则。配置 DEPLOY_HOST、DEPLOY_PORT（默认 22）、DEPLOY_USER、DEPLOY_SSH_KEY、DEPLOY_KNOWN_HOSTS（可信渠道核对的完整 known_hosts 条目）。当前工作流使用直连和独立受限密钥。服务器端须将 scripts/deploy.sh 安装为 /docker/antigravity-proxy/deploy.sh（root:root，0700），在 authorized_keys 中为专用公钥指定 restrict,command="/docker/antigravity-proxy/deploy.sh"。工作流只传递版本和提交，远端脚本变更需管理员审核后手动同步。
 - 默认手动触发 Deploy to JP-HND-01，填写已发布标签。仅在完成隔离验收后才考虑设置 ENABLE_AUTO_DEPLOY=true；还需开启镜像发布，且仅 master 推送的成功流水线触发自动更新。
 - scripts/deploy.sh 仅更新已运行的独立项目。依赖 bash、flock、curl、Docker Compose；保留原 .env、数据和旧镜像。AG_TAG 必须是唯一一行不带引号的固定版本。不要在 shell 导出覆盖 Compose 的同名变量。服务器 compose.yaml 不自动同步，版本变更需单独审核。
 - 部署前核对项目、目录、端口、当前健康状态和镜像提交，隔离运行 agy acp --help。替换容器后检查 Compose 健康与 HTTP 存活；失败尝试切回原版本。可能短暂中断。健康检查不覆盖模型层，主机断电、任务中断或回滚失败需人工核对实际容器与 .env。可用原发布标签手动恢复 AG_TAG 并运行 docker compose up -d --pull never --wait。镜像回滚不恢复数据；更新前另做加密备份。

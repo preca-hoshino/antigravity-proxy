@@ -63,4 +63,4 @@ jobs:
           printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/hosts"
           ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -i "$RUNNER_TEMP/key" \
-            -p "$PORT" "$USERNAME@$HOST" "bash -s -- $TARGET_TAG $TARGET_SHA" < scripts/deploy.sh
+            -p "$PORT" "$USERNAME@$HOST" "deploy $TARGET_TAG $TARGET_SHA"

@@ -9,12 +9,17 @@ cd /docker/antigravity-proxy
 exec 9>.deploy.lock
 flock -n 9
 name=antigravity-proxy
+# The dedicated SSH key is restricted to this installed, root-owned file.
+if [[ -n ${SSH_CONNECTION:-} ]]; then
+  [[ ${SSH_ORIGINAL_COMMAND:-} =~ ^deploy\ (v[0-9]+[.][0-9]+[.][0-9]+-b[0-9]+-[a-f0-9]{6})\ ([a-f0-9]{40})$ ]] || exit 1
+  set -- "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+fi
 tag=$1
 sha=$2
 [[ $tag =~ ^v[0-9]+[.][0-9]+[.][0-9]+-b[0-9]+-[a-f0-9]{6}$ && $sha =~ ^[0-9a-f]{40}$ ]]
 compose() { AG_TAG="$1" docker compose -p "$name" -f compose.yaml "${@:2}"; }
 health() {
-  [[ $(docker port "$name" 8317/tcp) == 127.0.0.1:8317 ]] &&
+  [[ $(docker port "$name" 8317/tcp) == 0.0.0.0:8317 ]] &&
   [[ $(curl -fsS --max-time 4 http://127.0.0.1:8317/healthz) == ok ]]
 }
 health

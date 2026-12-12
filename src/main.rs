@@ -1,5 +1,6 @@
 mod acp;
 mod chat;
+mod console;
 use axum::{
     body::Body,
     extract::State,
@@ -9,24 +10,13 @@ use axum::{
     Json, Router,
 };
 use chat::{Event, Turn};
+use console::{Account, Server};
 use serde_json::{json, Value};
 use std::{env, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, Mutex, Semaphore},
     time::timeout,
 };
-struct Account {
-    home: PathBuf,
-    worker: Mutex<Option<acp::Agent>>,
-    models: Mutex<Vec<String>>,
-    last: Mutex<Value>,
-}
-struct Server {
-    accounts: Vec<Account>,
-    slots: Semaphore,
-    api: String,
-    admin: String,
-}
 type App = Arc<Server>;
 fn auth(h: &HeaderMap, key: &str) -> bool {
     h.get("authorization")
@@ -37,57 +27,29 @@ fn auth(h: &HeaderMap, key: &str) -> bool {
 fn error(code: u16, msg: &str) -> Response {
     (StatusCode::from_u16(code).unwrap(),Json(json!({"error":{"message":msg,"type":if code==400{"invalid_request_error"}else{"server_error"}}}))).into_response()
 }
-async fn refresh(s: &Server) {
-    for a in &s.accounts {
-        if let Ok(mut w) = a.worker.try_lock() {
-            let result = timeout(Duration::from_secs(45), async {
-                let mut ag = acp::Agent::start(&a.home).await?;
-                let list = ag.probe().await?;
-                *w = Some(ag);
-                Ok::<_, &str>(list)
-            })
-            .await
-            .unwrap_or(Err("probe timeout"));
-            match result {
-                Ok(list) => {
-                    *a.models.lock().await = list;
-                    *a.last.lock().await = json!({"status":"ready"})
-                }
-                Err(e) => {
-                    *w = None;
-                    a.models.lock().await.clear();
-                    *a.last.lock().await = json!({"status":e})
-                }
-            }
-        }
-    }
-}
-async fn status(s: &Server) -> Value {
-    let mut rows = vec![];
-    for a in &s.accounts {
-        rows.push(json!({"account":a.home.file_name().unwrap().to_string_lossy(),"busy":a.worker.try_lock().is_err(),"models":a.models.lock().await.clone(),"last":a.last.lock().await.clone()}))
-    }
-    json!({"accounts":rows,"version":env!("CARGO_PKG_VERSION")})
-}
 async fn models(State(s): State<App>, h: HeaderMap) -> Response {
     if !auth(&h, &s.api) {
         return error(401, "unauthorized");
     }
     let mut ids = std::collections::BTreeSet::new();
-    for a in &s.accounts {
+    for a in s.accounts.read().await.iter() {
         ids.extend(a.models.lock().await.clone())
     }
     Json(json!({"object":"list","data":ids.iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"antigravity"})).collect::<Vec<_>>()})).into_response()
 }
 async fn execute(s: &Server, mut t: Turn, tx: &mpsc::Sender<Event>) -> acp::Result<Value> {
     let _permit = s.slots.try_acquire().map_err(|_| "queue full")?;
+    let order = s.order().await;
     let (a, mut worker) = timeout(Duration::from_secs(15), async {
         loop {
             let mut found = false;
-            for a in &s.accounts {
+            for a in &order {
                 if a.models.lock().await.contains(&t.model) {
                     found = true;
                     if let Ok(w) = a.worker.try_lock() {
+                        if !a.models.lock().await.contains(&t.model) {
+                            continue;
+                        }
                         return Ok((a, w));
                     }
                 }
@@ -106,7 +68,9 @@ async fn execute(s: &Server, mut t: Turn, tx: &mpsc::Sender<Event>) -> acp::Resu
             .await
             .map_err(|_| "start timeout")??,
     };
-    let result = tokio::select! {_=tx.closed()=>Err("disconnected"),res=timeout(Duration::from_secs(600),ag.run(&mut t,tx))=>res.unwrap_or(Err("generation timeout")).and_then(|r|t.end(r))};
+    let seconds = s.settings.read().await["timeout"].as_u64().unwrap_or(600);
+    let result = tokio::select! {_=tx.closed()=>Err("disconnected"),res=timeout(Duration::from_secs(seconds),ag.run(&mut t,tx))=>res.unwrap_or(Err("generation timeout")).and_then(|r|t.end(r))};
+    a.record(s, &result).await;
     match &result {
         Ok(end) => {
             *a.last.lock().await = json!({"status":end["reason"],"usage":end["usage"]});
@@ -201,35 +165,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "./data".into())).join("accounts");
     std::fs::create_dir_all(&root)?;
     let root = root.canonicalize()?;
-    let mut accounts = vec![];
-    for id in env::var("ACCOUNTS")
+    let mut names: Vec<String> = env::var("ACCOUNTS")
         .unwrap_or_else(|_| "default".into())
         .split(',')
-    {
-        if id.is_empty()
-            || !id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-        {
-            return Err("invalid account".into());
+        .map(str::to_owned)
+        .collect();
+    let mut managed = vec![];
+    for item in std::fs::read_dir(&root)? {
+        let item = item?;
+        if item.file_type()?.is_dir() && item.path().join("managed").is_file() {
+            managed.push(item.file_name().to_string_lossy().into_owned())
         }
-        let home = root.join(id);
-        acp::prepare(&home)?;
+    }
+    managed.sort();
+    names.extend(managed);
+    let mut accounts: Vec<Arc<Account>> = vec![];
+    for id in names {
+        if accounts.iter().any(|a| a.id.eq_ignore_ascii_case(&id)) {
+            continue;
+        }
+        let a = Account::new(&root, &id)?;
         if env::args().nth(1).as_deref() == Some("login")
             && env::args().nth(2).unwrap_or_else(|| "default".into()) == id
         {
-            let status = acp::command(&home)
+            let status = acp::command(&a.home)
                 .args(["acp", "--login"])
                 .status()
                 .await?;
             std::process::exit(status.code().unwrap_or(1))
         }
-        accounts.push(Account {
-            home,
-            worker: Mutex::new(None),
-            models: Mutex::default(),
-            last: Mutex::default(),
-        })
+        accounts.push(a);
     }
     if env::args().nth(1).is_some_and(|a| a != "serve") {
         return Err("usage: serve | login <configured account>".into());
@@ -240,14 +205,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("set distinct credentials (16+ chars)".into());
     }
     let s = Arc::new(Server {
-        accounts,
+        settings: tokio::sync::RwLock::new(
+            std::fs::read(root.join("settings.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| json!({"strategy":"priority","timeout":600})),
+        ),
+        accounts: tokio::sync::RwLock::new(accounts),
+        root,
+        cursor: Default::default(),
+        logs: Mutex::default(),
+        control: Mutex::default(),
         slots: Semaphore::new(16),
         api,
         admin,
     });
     let p = s.clone();
-    tokio::spawn(async move { refresh(&p).await });
-    let r=Router::new().route("/",get(||async{Html(include_str!("../web/index.html"))})).route("/healthz",get(||async{"ok"})).route("/v1/models",get(models)).route("/v1/chat/completions",post(chat)).route("/api/refresh",post(|State(s):State<App>,h:HeaderMap|async move{if !auth(&h,&s.admin){return error(401,"unauthorized")}refresh(&s).await;Json(status(&s).await).into_response()})).route("/api/sse",get(|State(s):State<App>,h:HeaderMap|async move{if !auth(&h,&s.admin){return error(401,"unauthorized")}sse(Body::from_stream(async_stream::stream!{loop{yield Ok::<_,std::convert::Infallible>(format!("data: {}\n\n",status(&s).await));tokio::time::sleep(Duration::from_secs(3)).await}}))})).with_state(s);
+    tokio::spawn(async move {
+        let _guard = p.control.lock().await;
+        console::refresh(&p, "", false).await
+    });
+    let r = console::routes()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(s);
     axum::serve(
         tokio::net::TcpListener::bind(
             env::var("LISTEN").unwrap_or_else(|_| "127.0.0.1:8317".into()),
