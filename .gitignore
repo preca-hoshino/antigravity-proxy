@@ -1,4 +1,5 @@
 # Rust targets & build artifacts
+/data
 /target
 Cargo.lock.bak
 *.pdb

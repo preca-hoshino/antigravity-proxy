@@ -1,48 +1,19 @@
-<!DOCTYPE html>
-<html lang="en" class="h-full antialiased">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Antigravity Console</title>
-    
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
-    
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="js/tailwind-config.js"></script>
-    <link rel="stylesheet" href="css/styles.css">
-</head>
-<body class="bg-zinc-50 dark:bg-black text-zinc-900 dark:text-zinc-200 h-full flex flex-col transition-colors duration-300 overflow-hidden font-mono selection:bg-emerald-500/30 selection:text-emerald-700 dark:selection:text-emerald-200">
-
-    <div id="header-container"></div>
-    <main id="main-container" class="flex-grow flex flex-col h-[calc(100vh-4rem)] overflow-hidden"></main>
-    <div id="modal-container"></div>
-
-    <script src="js/app.js"></script>
-    <script>
-        async function loadComponent(id, url) {
-            try {
-                const res = await fetch(url);
-                if (!res.ok) throw new Error(`Failed to load ${url}`);
-                document.getElementById(id).innerHTML = await res.text();
-            } catch (e) {
-                console.error(e);
-                document.getElementById(id).innerHTML = `<div class="p-4 text-rose-500">Error loading component: ${e.message}</div>`;
-            }
-        }
-
-        (async () => {
-            await Promise.all([
-                loadComponent('header-container', 'components/header.html'),
-                loadComponent('main-container', 'components/main.html'),
-                loadComponent('modal-container', 'components/config-modal.html')
-            ]);
-            
-            if (window.initializeApp) {
-                window.initializeApp();
-            }
-        })();
-    </script>
-</body>
-</html>
+<!doctype html><html lang="zh-CN"><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Antigravity Proxy · 控制台</title>
+<style>
+:root{color-scheme:light;--page:#fafafa;--card:white;--text:#18181b;--muted:#71717a;--border:#e4e4e7;--green:#047857}html.dark{color-scheme:dark;--page:#0a0a0a;--card:#101011;--text:#fafafa;--muted:#a1a1aa;--border:#29292d;--green:#34d399}*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);font:14px/1.6 system-ui}header{background:var(--card);border-bottom:1px solid var(--border)}nav,main{max-width:1120px;margin:auto;padding:18px 24px}nav,section{display:flex;align-items:center;gap:10px;flex-wrap:wrap}b,h2{margin-right:auto}h2{font-size:17px}strong{font-size:24px;display:block}section article{flex:1;min-width:145px}article,form,details{border:1px solid var(--border);background:var(--card);border-radius:12px;padding:20px;box-shadow:0 1px 3px #00000008}button,input{border-radius:7px;background:var(--card);color:inherit;border:1px solid var(--border);padding:9px 14px}button,summary{cursor:pointer}button:hover{border-color:var(--muted)}button.primary{background:var(--text);color:var(--page)}form{max-width:410px;margin:10vh auto}form input,form button{width:100%;margin:6px 0}.ok{color:var(--green)}small,p,th{color:var(--muted)}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13px}th,td{padding:13px;text-align:left;border-bottom:1px solid var(--border)}td,code,strong{font-family:ui-monospace,monospace}#list{overflow:auto;padding:4px}details{margin-top:20px;overflow-wrap:anywhere}#models{display:flex;gap:8px;flex-wrap:wrap}#notice{color:#dc5454}
+</style><header><nav><b>◬　Antigravity Proxy　<small id="ver">ACP</small></b><span id="state"></span><button id="theme">◐ 主题</button><button id="logout" hidden>退出</button></nav></header><main><form id="login"><h2>登录控制台</h2><p>输入管理密码，非 API Key。</p><input type="password" required autocomplete="current-password" placeholder="管理密码"><button class="primary">登录</button></form><p id="notice" role=alert></p>
+<div id="dashboard" hidden><section><h2>运行概览</h2><button id="probe">重新探测空闲账号</button></section><section id="cards"></section><h2>账号 · 最近一轮</h2><article id="list"><table><thead><tr><th>账号</th><th>状态</th><th>模型</th><th>输入</th><th>输出</th><th>缓存读取</th><th>推理</th></tr></thead><tbody></tbody></table></article><h2>可用模型　<small>点击复制 ID</small></h2><div id="models"></div><details><summary>连接与账号授权</summary><p>OpenAI Base URL：<code id="url"></code></p>在服务器部署目录运行 <code>docker compose exec antigravity-proxy antigravity-proxy login default</code>，完成后重新探测。— 表示未报告，不等于 0。</details></div></main>
+<script>
+const el=id=>document.getElementById(id);let headers;
+el('url').textContent=location.origin+'/v1';el('theme').onclick=()=>document.documentElement.classList.toggle('dark');el('logout').onclick=()=>location.reload();
+function add(parent,tag,text){const item=document.createElement(tag);item.textContent=text;parent.append(item);return item}
+function render({accounts,version}){
+ for(const k of ['dashboard','logout'])el(k).hidden=false;el('login').hidden=true;el('ver').textContent='v'+version;el('state').textContent='● 已连接';el('state').className='ok';
+ const models=[...new Set(accounts.flatMap(a=>a.models))];const cards=el('cards');cards.replaceChildren();
+ for(const [key,n] of [['账号',accounts.length],['已发现模型的账号',accounts.filter(a=>a.models.length).length],['处理中',accounts.filter(a=>a.busy).length],['可用模型',models.length]])add(add(cards,'article',key),'strong',n);
+ const body=document.querySelector('tbody');body.replaceChildren();for(const a of accounts){const tr=add(body,'tr',''),u=a.last?.usage;for(const x of [a.account,a.busy?'处理中':a.last?.status,a.models.length,u?.prompt_tokens,u?.completion_tokens,u?.prompt_tokens_details?.cached_tokens,u?.completion_tokens_details?.reasoning_tokens])add(tr,'td',x??'—')}
+ el('models').replaceChildren();for(const m of models)add(el('models'),'button',m).onclick=async()=>{try{await navigator.clipboard.writeText(m);el('notice').textContent='已复制 '+m}catch{el('notice').textContent=m}};
+}
+el('probe').onclick=async e=>{e.target.disabled=true;try{let r=await fetch('/api/refresh',{headers,method:'POST'});if(!r.ok)throw Error();render(await r.json())}catch{el('notice').textContent='探测失败'}finally{e.target.disabled=false}};
+el('login').onsubmit=async e=>{e.preventDefault();headers={Authorization:'Bearer '+e.target.elements[0].value};e.target.reset();el('notice').textContent='';try{let r=await fetch('/api/sse',{headers});if(!r.ok)throw Error('登录失败');let pending='';for await(const part of r.body.pipeThrough(new TextDecoderStream())){pending+=part;let frames=pending.split('\n\n');pending=frames.pop();for(let f of frames)if(f.startsWith('data: '))render(JSON.parse(f.slice(6)))}throw Error('连接断开')}catch(err){el('state').textContent='未连接';el('state').className='';el('notice').textContent=err.message+'，请重新登录。';el('login').hidden=false;el('dashboard').hidden=true}};
+</script></html>

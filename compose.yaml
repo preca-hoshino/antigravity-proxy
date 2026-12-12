@@ -1,0 +1,27 @@
+services:
+  antigravity-proxy:
+    image: ghcr.io/preca-hoshino/antigravity-proxy:${AG_TAG:-latest}
+    container_name: antigravity-proxy
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    ports: ["127.0.0.1:8317:8317"]
+    networks: [1panel-network]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    volumes: ["./data:/data:rw"]
+    environment:
+      AG_API_KEY: ${AG_API_KEY:?required}
+      AG_WEB_PASSWORD: ${AG_WEB_PASSWORD:?required}
+      ACCOUNTS: ${ACCOUNTS:-default}
+    mem_limit: 384m
+    cpus: 0.75
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+networks:
+  1panel-network:
+    external: true

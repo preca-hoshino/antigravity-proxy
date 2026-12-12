@@ -1,0 +1,66 @@
+name: Deploy to JP-HND-01
+on:
+  workflow_run:
+    workflows: ["CI & Release Pipeline"]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published release tag (vX.Y.Z-bN-sha)
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: deploy-antigravity-jp-hnd-01
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.ENABLE_AUTO_DEPLOY == 'true' && vars.ENABLE_IMAGE_PUBLISH == 'true' &&
+        github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN: ${{ github.event.workflow_run.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$SHA" ]]; then
+            [[ $(git rev-parse origin/master) == "$SHA" ]]
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+            TAG="v$version-b$RUN-${SHA:0:6}"
+          fi
+          [[ $TAG =~ ^v[0-9]+[.][0-9]+[.][0-9]+-b[0-9]+-[a-f0-9]{6}$ ]]
+          gh release view "$TAG" --json isDraft --jq .isDraft | grep -qx false
+          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$commit" origin/master
+          [[ -z "$SHA" || "$SHA" == "$commit" ]]
+          echo "TARGET_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "TARGET_SHA=$commit" >> "$GITHUB_ENV"
+      - name: Verify SSH identity and deploy
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+          USERNAME: ${{ secrets.DEPLOY_USER }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$KNOWN" > "$RUNNER_TEMP/hosts"
+          ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/hosts" -i "$RUNNER_TEMP/key" \
+            -p "$PORT" "$USERNAME@$HOST" "bash -s -- $TARGET_TAG $TARGET_SHA" < scripts/deploy.sh

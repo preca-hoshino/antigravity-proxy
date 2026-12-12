@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/*.rs
+!web/
+!web/index.html
+!scripts/
+!scripts/install-agy.sh

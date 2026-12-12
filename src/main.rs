@@ -1,437 +1,260 @@
-pub mod account;
-pub mod cli;
-pub mod config;
-pub mod logger;
-pub mod proxy;
-pub mod upstream;
-
-use account::manager::AccountManager;
-use account::storage::{AccountStorage, AntigravityAccount};
-use clap::{CommandFactory, Parser};
-use cli::{AccountSubcommands, Cli, Commands, ConfigSubcommands};
-use colored::Colorize;
-use comfy_table::{presets::UTF8_FULL, Cell, Color, Row, Table};
-use config::AppConfig;
-use proxy::server::build_router;
-use reqwest::Client;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use upstream::headers::generate_fingerprint;
-use upstream::oauth::{exchange_code, generate_auth_url, get_project_id, get_user_email, refresh_access_token};
-
-fn build_http_client(cfg: &AppConfig) -> Result<Client, Box<dyn std::error::Error>> {
-    let mut client_builder = Client::builder()
-        .pool_max_idle_per_host(10)
-        .tcp_keepalive(std::time::Duration::from_secs(60));
-
-    if let Some(ref proxy_url) = cfg.server.proxy {
-        if !proxy_url.trim().is_empty() {
-            let proxy = reqwest::Proxy::all(proxy_url)?;
-            client_builder = client_builder.proxy(proxy);
-        }
-    }
-
-    Ok(client_builder.build()?)
+mod acp;
+mod chat;
+use axum::{
+    body::Body,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chat::{Event, Turn};
+use serde_json::{json, Value};
+use std::{env, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    sync::{mpsc, Mutex, Semaphore},
+    time::timeout,
+};
+struct Account {
+    home: PathBuf,
+    worker: Mutex<Option<acp::Agent>>,
+    models: Mutex<Vec<String>>,
+    last: Mutex<Value>,
 }
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-
-    let cmd = match cli.command {
-        Some(cmd) => cmd,
-        None => {
-            let mut cmd = Cli::command();
-            cmd.print_help()?;
-            println!();
-            return Ok(());
-        }
-    };
-
-    match cmd {
-        Commands::Serve(args) => {
-            let mut cfg = AppConfig::load_or_create(&args.config);
-            let level = cli.log_level.as_deref().unwrap_or(&cfg.server.log_level);
-            let broadcaster = logger::init_logger(level, cli.log_level.is_some())?;
-
-            if args.host != "127.0.0.1" {
-                cfg.server.host = args.host.clone();
-            }
-            if args.port != 8317 {
-                cfg.server.port = args.port;
-            }
-            if args.accounts.to_string_lossy() != "antigravity-accounts.json" {
-                cfg.server.accounts_file = args.accounts.to_string_lossy().to_string();
-            }
-
-            let client = build_http_client(&cfg)?;
-
-            let config_arc = Arc::new(cfg);
-            let storage = AccountStorage::new(&config_arc.server.accounts_file);
-            let account_manager = Arc::new(AccountManager::new(storage, config_arc.clone(), client.clone()));
-
-            let router = build_router(account_manager.clone(), config_arc.clone(), client, broadcaster)?;
-
-            let addr: SocketAddr = format!("{}:{}", config_arc.server.host, config_arc.server.port).parse()?;
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-
-            println!("{}", "=========================================================".bright_cyan());
-            println!("  {}", "🚀 ANTIGRAVITY PROXY (Rust Core Edition v0.8.0)".bold().bright_green());
-            println!("{}", "=========================================================".bright_cyan());
-            println!("  {} http://{}/v1", "• OpenAI API Endpoint: ".bright_yellow(), addr);
-            println!("  {} http://{}/v1beta", "• Gemini API Endpoint: ".bright_yellow(), addr);
-            println!("  {} http://{}", "• Web Management UI:   ".bright_yellow(), addr);
-            println!("  {} {}", "• Accounts File:       ".bright_yellow(), config_arc.server.accounts_file.cyan());
-            println!("  {} {}", "• Config File:         ".bright_yellow(), args.config.display().to_string().cyan());
-            if let Some(ref p) = config_arc.server.proxy {
-                println!("  {} {}", "• Outbound Proxy:      ".bright_yellow(), p.magenta());
-            }
-            println!("  {} {}", "• Active Strategy:     ".bright_yellow(), config_arc.rotation.strategy.cyan());
-            println!("{}", "=========================================================".bright_cyan());
-
-            axum::serve(listener, router).await?;
-        }
-
-        Commands::Account(args) => {
-            let cfg = AppConfig::load_or_create(&args.config);
-            let client = build_http_client(&cfg)?;
-            let storage = AccountStorage::new(&args.file);
-
-            match args.action {
-                AccountSubcommands::List { json } => {
-                    let accounts = storage.load_accounts();
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&accounts)?);
-                        return Ok(());
-                    }
-
-                    if accounts.is_empty() {
-                        println!("{}", "No accounts configured yet. Use 'account add' to add one.".yellow());
-                        return Ok(());
-                    }
-
-                    let mut table = Table::new();
-                    table.load_preset(UTF8_FULL);
-                    table.set_header(vec![
-                        Cell::new("Email").fg(Color::Cyan),
-                        Cell::new("Health").fg(Color::Green),
-                        Cell::new("Project ID").fg(Color::Yellow),
-                        Cell::new("Cool Down").fg(Color::Magenta),
-                        Cell::new("Quotas Left").fg(Color::Blue),
-                    ]);
-
-                    let now = chrono::Utc::now().timestamp_millis();
-
-                    for acc in accounts {
-                        let health_color = if acc.health_score > 80.0 {
-                            Color::Green
-                        } else if acc.health_score > 50.0 {
-                            Color::Yellow
-                        } else {
-                            Color::Red
-                        };
-
-                        let cd_str = if acc.cooldowns.is_empty() {
-                            "Ready".to_string()
-                        } else {
-                            acc.cooldowns
-                                .iter()
-                                .filter(|(_, exp)| **exp > now)
-                                .map(|(k, exp)| format!("{}: {}s", k.split('|').last().unwrap_or(""), (*exp - now) / 1000))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        let cd_display = if cd_str.is_empty() { "Ready".to_string() } else { cd_str };
-
-                        let quota_summary = acc
-                            .quota
-                            .map(|qs| {
-                                qs.iter()
-                                    .take(3)
-                                    .map(|q| format!("{}: {:.0}%", q.group_name, q.get_percentage()))
-                                    .collect::<Vec<_>>()
-                                    .join(" | ")
-                            })
-                            .unwrap_or_else(|| "N/A".to_string());
-
-                        table.add_row(Row::from(vec![
-                            Cell::new(&acc.email),
-                            Cell::new(format!("{:.0}", acc.health_score)).fg(health_color),
-                            Cell::new(acc.project_id.as_deref().unwrap_or("N/A")),
-                            Cell::new(cd_display),
-                            Cell::new(quota_summary),
-                        ]));
-                    }
-
-                    println!("{table}");
-                }
-
-                AccountSubcommands::Add { token, oauth } => {
-                    if let Some(refresh_token) = token {
-                        println!("{}", "Exchanging refresh token for access token...".cyan());
-                        let token_res = refresh_access_token(&client, &refresh_token).await?;
-                        let email = get_user_email(&client, &token_res.access_token).await?;
-                        let fp = generate_fingerprint(Some(&email));
-                        let project_id = get_project_id(&client, &token_res.access_token, &fp).await?;
-
-                        let new_account = AntigravityAccount {
-                            email: email.clone(),
-                            refresh_token,
-                            access_token: Some(token_res.access_token),
-                            expires_at: Some(chrono::Utc::now().timestamp_millis() + (token_res.expires_in * 1000)),
-                            project_id: if project_id.is_empty() { None } else { Some(project_id) },
-                            health_score: 100.0,
-                            last_used: 0,
-                            token_usage: 0,
-                            cooldowns: std::collections::HashMap::new(),
-                            fingerprint: Some(fp),
-                            quota: None,
-                        };
-
-                        let mut accounts = storage.load_accounts();
-                        accounts.retain(|a| a.email != email);
-                        accounts.push(new_account);
-                        storage.save_accounts(&accounts)?;
-
-                        println!("{} Account added: {}", "✔".green(), email.bold());
-                    } else if oauth {
-                        let auth_port = 8317;
-                        let auth_url = generate_auth_url(auth_port);
-
-                        println!("{}", "Starting temporary local OAuth listener on port 8317...".cyan());
-                        println!("Please authorize Antigravity in your browser:");
-                        println!("  {}", auth_url.bright_blue().underline());
-
-                        let _ = open::that(&auth_url);
-
-                        use axum::{extract::Query, routing::get, Router};
-                        use std::sync::mpsc;
-
-                        let (tx, rx) = mpsc::channel::<String>();
-                        let tx_arc = Arc::new(std::sync::Mutex::new(Some(tx)));
-
-                        let app = Router::new().route(
-                            "/oauth-callback",
-                            get({
-                                let tx_clone = tx_arc.clone();
-                                move |Query(params): Query<std::collections::HashMap<String, String>>| async move {
-                                    if let Some(code) = params.get("code") {
-                                        if let Some(tx) = tx_clone.lock().unwrap().take() {
-                                            let _ = tx.send(code.clone());
-                                        }
-                                        "<h1>Authorization Successful!</h1><p>You can close this tab and return to the terminal.</p>"
-                                    } else {
-                                        "<h1>Authorization Failed!</h1>"
-                                    }
-                                }
-                            }),
-                        );
-
-                        let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", auth_port)).await?;
-                        let server_handle = tokio::spawn(async move {
-                            let _ = axum::serve(listener, app).await;
-                        });
-
-                        println!("{}", "Waiting for browser OAuth callback...".yellow());
-                        let code = rx.recv()?;
-                        server_handle.abort();
-
-                        let redirect_uri = format!("http://localhost:{}/oauth-callback", auth_port);
-                        let token_res = exchange_code(&client, &code, &redirect_uri).await?;
-                        let refresh_token = token_res.refresh_token.ok_or("No refresh token returned by Google")?;
-                        let email = get_user_email(&client, &token_res.access_token).await?;
-                        let fp = generate_fingerprint(Some(&email));
-                        let project_id = get_project_id(&client, &token_res.access_token, &fp).await?;
-
-                        let new_account = AntigravityAccount {
-                            email: email.clone(),
-                            refresh_token,
-                            access_token: Some(token_res.access_token),
-                            expires_at: Some(chrono::Utc::now().timestamp_millis() + (token_res.expires_in * 1000)),
-                            project_id: if project_id.is_empty() { None } else { Some(project_id) },
-                            health_score: 100.0,
-                            last_used: 0,
-                            token_usage: 0,
-                            cooldowns: std::collections::HashMap::new(),
-                            fingerprint: Some(fp),
-                            quota: None,
-                        };
-
-                        let mut accounts = storage.load_accounts();
-                        accounts.retain(|a| a.email != email);
-                        accounts.push(new_account);
-                        storage.save_accounts(&accounts)?;
-
-                        println!("{} OAuth login successful! Added account: {}", "✔".green(), email.bold());
-                    } else {
-                        println!("Please provide either --oauth or --token <REFRESH_TOKEN>");
-                    }
-                }
-
-                AccountSubcommands::Refresh { email } => {
-                    let mut accounts = storage.load_accounts();
-                    for acc in accounts.iter_mut() {
-                        if let Some(ref target) = email {
-                            if acc.email != *target {
-                                continue;
-                            }
-                        }
-
-                        println!("Refreshing tokens and quota for {}...", acc.email.cyan());
-                        if let Ok(token_res) = refresh_access_token(&client, &acc.refresh_token).await {
-                            acc.access_token = Some(token_res.access_token.clone());
-                            acc.expires_at = Some(chrono::Utc::now().timestamp_millis() + (token_res.expires_in * 1000));
-
-                            let fp = acc.fingerprint.clone().unwrap_or_else(|| generate_fingerprint(Some(&acc.email)));
-                            if let Some(ref pid) = acc.project_id {
-                                match upstream::quota::fetch_quota(&client, &token_res.access_token, &fp, pid).await {
-                                    Ok(quotas) => {
-                                        println!("Fetched {} quotas", quotas.len());
-                                        acc.quota = Some(quotas);
-                                    }
-                                    Err(e) => {
-                                        eprintln!("Failed to fetch quota: {}", e);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Err(e) = storage.save_accounts(&accounts) {
-                        eprintln!("Failed to save accounts: {}", e);
-                    }
-                    println!("{} Quotas and tokens refreshed.", "✔".green());
-                }
-
-                AccountSubcommands::Remove { email } => {
-                    let mut accounts = storage.load_accounts();
-                    let len_before = accounts.len();
-                    accounts.retain(|a| a.email != email);
-                    if accounts.len() < len_before {
-                        storage.save_accounts(&accounts)?;
-                        println!("{} Removed account {}", "✔".green(), email.cyan());
-                    } else {
-                        println!("Account {} not found.", email.yellow());
-                    }
-                }
-
-                AccountSubcommands::Reset { email } => {
-                    let mut accounts = storage.load_accounts();
-                    for acc in accounts.iter_mut() {
-                        if let Some(ref target) = email {
-                            if acc.email != *target {
-                                continue;
-                            }
-                        }
-                        acc.cooldowns.clear();
-                        acc.health_score = 100.0;
-                    }
-                    storage.save_accounts(&accounts)?;
-                    println!("{} Reset cooldowns and health score.", "✔".green());
-                }
-            }
-        }
-
-        Commands::Models(args) => {
-            let cfg = AppConfig::load_or_create(&args.config);
-            let client = build_http_client(&cfg)?;
-            let storage = AccountStorage::new(&args.file);
-            let accounts = storage.load_accounts();
-
-            if accounts.is_empty() {
-                println!("{}", "No accounts configured yet. Use 'account add' to add one.".yellow());
-                return Ok(());
-            }
-
-            let mut all_results = Vec::new();
-
-            for mut acc in accounts {
-                if let Some(ref target) = args.email {
-                    if acc.email != *target {
-                        continue;
-                    }
-                }
-
-                let now = chrono::Utc::now().timestamp_millis();
-                let needs_refresh = match acc.expires_at {
-                    Some(exp) => now + 60_000 >= exp,
-                    None => true,
-                };
-
-                if needs_refresh || acc.access_token.is_none() {
-                    if let Ok(token_res) = refresh_access_token(&client, &acc.refresh_token).await {
-                        acc.access_token = Some(token_res.access_token);
-                        acc.expires_at = Some(now + (token_res.expires_in * 1000));
-                    }
-                }
-
-                let fp = acc.fingerprint.clone().unwrap_or_else(|| generate_fingerprint(Some(&acc.email)));
-                if let (Some(token), Some(project_id)) = (&acc.access_token, &acc.project_id) {
-                    if !args.json {
-                        println!("Fetching upstream model catalog for {}...", acc.email.cyan());
-                    }
-                    match upstream::quota::fetch_available_models_raw(&client, token, &fp, project_id).await {
-                        Ok(res) => {
-                            all_results.push((acc.email.clone(), res));
-                        }
-                        Err(e) => {
-                            eprintln!("Failed to fetch upstream models for {}: {}", acc.email.yellow(), e);
-                        }
-                    }
-                }
-            }
-
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&all_results)?);
-                return Ok(());
-            }
-
-            for (email, res) in all_results {
-                upstream::quota::print_models_summary_table(&email, &res);
-            }
-        }
-
-        Commands::Config(args) => match args.action {
-            ConfigSubcommands::Show => {
-                let cfg = AppConfig::load_or_create(&args.file);
-                println!("{}", toml::to_string_pretty(&cfg)?);
-            }
-            ConfigSubcommands::Set { key, value } => {
-                println!("Config key: {}, value: {}", key, value);
-            }
-        },
-
-        Commands::Test(args) => {
-            println!("Testing proxy endpoint: {}", args.url.cyan());
-            println!("Model: {}", args.model.green());
-
-            let client = Client::new();
-            let start = std::time::Instant::now();
-
-            let payload = serde_json::json!({
-                "model": args.model,
-                "messages": [
-                    { "role": "user", "content": "Hello, please reply with 'Proxy works perfectly!'" }
-                ],
-                "stream": false
-            });
-
-            match client.post(&args.url).json(&payload).send().await {
-                Ok(res) => {
-                    let elapsed = start.elapsed();
-                    let status = res.status();
-                    let body = res.text().await.unwrap_or_default();
-                    if status.is_success() {
-                        println!("{} Response ({:?}):\n{}", "✔ Status 200 OK".green().bold(), elapsed, body);
-                    } else {
-                        println!("{} Response: {}", format!("✖ Status {}", status).red().bold(), body);
-                    }
+struct Server {
+    accounts: Vec<Account>,
+    slots: Semaphore,
+    api: String,
+    admin: String,
+}
+type App = Arc<Server>;
+fn auth(h: &HeaderMap, key: &str) -> bool {
+    h.get("authorization")
+        .and_then(|x| x.to_str().ok())
+        .and_then(|x| x.strip_prefix("Bearer "))
+        == Some(key)
+}
+fn error(code: u16, msg: &str) -> Response {
+    (StatusCode::from_u16(code).unwrap(),Json(json!({"error":{"message":msg,"type":if code==400{"invalid_request_error"}else{"server_error"}}}))).into_response()
+}
+async fn refresh(s: &Server) {
+    for a in &s.accounts {
+        if let Ok(mut w) = a.worker.try_lock() {
+            let result = timeout(Duration::from_secs(45), async {
+                let mut ag = acp::Agent::start(&a.home).await?;
+                let list = ag.probe().await?;
+                *w = Some(ag);
+                Ok::<_, &str>(list)
+            })
+            .await
+            .unwrap_or(Err("probe timeout"));
+            match result {
+                Ok(list) => {
+                    *a.models.lock().await = list;
+                    *a.last.lock().await = json!({"status":"ready"})
                 }
                 Err(e) => {
-                    println!("{} Error: {}", "✖ Failed to connect".red().bold(), e);
+                    *w = None;
+                    a.models.lock().await.clear();
+                    *a.last.lock().await = json!({"status":e})
                 }
             }
         }
     }
-
+}
+async fn status(s: &Server) -> Value {
+    let mut rows = vec![];
+    for a in &s.accounts {
+        rows.push(json!({"account":a.home.file_name().unwrap().to_string_lossy(),"busy":a.worker.try_lock().is_err(),"models":a.models.lock().await.clone(),"last":a.last.lock().await.clone()}))
+    }
+    json!({"accounts":rows,"version":env!("CARGO_PKG_VERSION")})
+}
+async fn models(State(s): State<App>, h: HeaderMap) -> Response {
+    if !auth(&h, &s.api) {
+        return error(401, "unauthorized");
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for a in &s.accounts {
+        ids.extend(a.models.lock().await.clone())
+    }
+    Json(json!({"object":"list","data":ids.iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"antigravity"})).collect::<Vec<_>>()})).into_response()
+}
+async fn execute(s: &Server, mut t: Turn, tx: &mpsc::Sender<Event>) -> acp::Result<Value> {
+    let _permit = s.slots.try_acquire().map_err(|_| "queue full")?;
+    let (a, mut worker) = timeout(Duration::from_secs(15), async {
+        loop {
+            let mut found = false;
+            for a in &s.accounts {
+                if a.models.lock().await.contains(&t.model) {
+                    found = true;
+                    if let Ok(w) = a.worker.try_lock() {
+                        return Ok((a, w));
+                    }
+                }
+            }
+            if !found {
+                return Err("model unavailable");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await
+        }
+    })
+    .await
+    .map_err(|_| "queue timeout")??;
+    let mut ag = match worker.take() {
+        Some(a) => a,
+        None => timeout(Duration::from_secs(45), acp::Agent::start(&a.home))
+            .await
+            .map_err(|_| "start timeout")??,
+    };
+    let result = tokio::select! {_=tx.closed()=>Err("disconnected"),res=timeout(Duration::from_secs(600),ag.run(&mut t,tx))=>res.unwrap_or(Err("generation timeout")).and_then(|r|t.end(r))};
+    match &result {
+        Ok(end) => {
+            *a.last.lock().await = json!({"status":end["reason"],"usage":end["usage"]});
+            if matches!(
+                timeout(Duration::from_secs(4), ag.close()).await,
+                Ok(Ok(()))
+            ) {
+                *worker = Some(ag)
+            }
+        }
+        Err(e) => {
+            *a.last.lock().await = json!({"status":e});
+            let _ = timeout(Duration::from_secs(2), ag.cancel()).await;
+        }
+    }
+    result
+}
+fn sse(body: Body) -> Response {
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(body)
+        .unwrap()
+}
+async fn chat(State(s): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Response {
+    if !auth(&h, &s.api) {
+        return error(401, "unauthorized");
+    }
+    let t = match Turn::parse(&v) {
+        Ok(t) => t,
+        Err(e) => return error(400, e),
+    };
+    let usage = v["stream_options"]["include_usage"] == true;
+    let mut base = json!({"id":format!("chatcmpl-{}",uuid::Uuid::new_v4().simple()),"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),"model":t.model});
+    let (tx, mut rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let ev = match execute(&s, t, &tx).await {
+            Ok(end) => Event::End(end),
+            Err(e) => Event::Error(e),
+        };
+        let _ = tx.send(ev).await;
+    });
+    let mut first = rx.recv().await;
+    if let Some(Event::Error(e)) = first {
+        return error(
+            match e {
+                "unsupported model option" => 400,
+                "model unavailable" => 404,
+                "queue timeout" | "queue full" => 503,
+                _ => 502,
+            },
+            e,
+        );
+    }
+    if v["stream"] != true {
+        let mut text = String::new();
+        loop {
+            match first.take() {
+                Some(Event::Text(x)) => text.push_str(&x),
+                Some(Event::End(end)) => {
+                    text.push_str(end["tail"].as_str().unwrap());
+                    let mut msg = json!({"role":"assistant","content":text});
+                    if end["reason"] == "tool_calls" {
+                        msg["tool_calls"] = end["calls"].clone()
+                    }
+                    base["object"] = json!("chat.completion");
+                    base["choices"] =
+                        json!([{"index":0,"message":msg,"finish_reason":end["reason"]}]);
+                    if !end["usage"].is_null() {
+                        base["usage"] = end["usage"].clone()
+                    }
+                    return Json(base).into_response();
+                }
+                Some(Event::Error(e)) => return error(502, e),
+                None => return error(502, "stream lost"),
+            };
+            first = rx.recv().await
+        }
+    }
+    base["object"] = json!("chat.completion.chunk");
+    if usage {
+        base["usage"] = Value::Null
+    }
+    sse(Body::from_stream(
+        async_stream::stream! {let chunk=|d:Value,r:Value|{let mut c=base.clone();c["choices"]=json!([{"index":0,"delta":d,"finish_reason":r}]);format!("data: {c}\n\n")};yield Ok::<_,std::convert::Infallible>(chunk(json!({"role":"assistant"}),Value::Null));loop{match first.take(){Some(Event::Text(x))=>yield Ok(chunk(json!({"content":x}),Value::Null)),Some(Event::End(mut e))=>{if e["tail"]!=""{yield Ok(chunk(json!({"content":e["tail"]}),Value::Null))}for(i,c)in e["calls"].as_array_mut().unwrap().iter_mut().enumerate(){c["index"]=json!(i);yield Ok(chunk(json!({"tool_calls":[c]}),Value::Null))}yield Ok(chunk(json!({}),e["reason"].clone()));if usage&&!e["usage"].is_null(){let mut u=base.clone();u["choices"]=json!([]);u["usage"]=e["usage"].clone();yield Ok(format!("data: {u}\n\n"))}yield Ok("data: [DONE]\n\n".into());break},ev=>{let msg=if let Some(Event::Error(e))=ev{e}else{"stream lost"};yield Ok(format!("data: {}\n\n",json!({"error":{"message":msg}})));break}}loop{match timeout(Duration::from_secs(15),rx.recv()).await{Ok(e)=>{first=e;break},Err(_)=>yield Ok(": ping\n\n".into())}}}},
+    ))
+}
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root =
+        PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "./data".into())).join("accounts");
+    std::fs::create_dir_all(&root)?;
+    let root = root.canonicalize()?;
+    let mut accounts = vec![];
+    for id in env::var("ACCOUNTS")
+        .unwrap_or_else(|_| "default".into())
+        .split(',')
+    {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return Err("invalid account".into());
+        }
+        let home = root.join(id);
+        acp::prepare(&home)?;
+        if env::args().nth(1).as_deref() == Some("login")
+            && env::args().nth(2).unwrap_or_else(|| "default".into()) == id
+        {
+            let status = acp::command(&home)
+                .args(["acp", "--login"])
+                .status()
+                .await?;
+            std::process::exit(status.code().unwrap_or(1))
+        }
+        accounts.push(Account {
+            home,
+            worker: Mutex::new(None),
+            models: Mutex::default(),
+            last: Mutex::default(),
+        })
+    }
+    if env::args().nth(1).is_some_and(|a| a != "serve") {
+        return Err("usage: serve | login <configured account>".into());
+    }
+    let api = env::var("AG_API_KEY")?;
+    let admin = env::var("AG_WEB_PASSWORD")?;
+    if api.len() < 16 || admin.len() < 16 || api == admin {
+        return Err("set distinct credentials (16+ chars)".into());
+    }
+    let s = Arc::new(Server {
+        accounts,
+        slots: Semaphore::new(16),
+        api,
+        admin,
+    });
+    let p = s.clone();
+    tokio::spawn(async move { refresh(&p).await });
+    let r=Router::new().route("/",get(||async{Html(include_str!("../web/index.html"))})).route("/healthz",get(||async{"ok"})).route("/v1/models",get(models)).route("/v1/chat/completions",post(chat)).route("/api/refresh",post(|State(s):State<App>,h:HeaderMap|async move{if !auth(&h,&s.admin){return error(401,"unauthorized")}refresh(&s).await;Json(status(&s).await).into_response()})).route("/api/sse",get(|State(s):State<App>,h:HeaderMap|async move{if !auth(&h,&s.admin){return error(401,"unauthorized")}sse(Body::from_stream(async_stream::stream!{loop{yield Ok::<_,std::convert::Infallible>(format!("data: {}\n\n",status(&s).await));tokio::time::sleep(Duration::from_secs(3)).await}}))})).with_state(s);
+    axum::serve(
+        tokio::net::TcpListener::bind(
+            env::var("LISTEN").unwrap_or_else(|_| "127.0.0.1:8317".into()),
+        )
+        .await?,
+        r,
+    )
+    .await?;
     Ok(())
 }
