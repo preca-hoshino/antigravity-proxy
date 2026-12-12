@@ -24,22 +24,7 @@ impl Turn {
             .filter(|s| !s.is_empty())
             .ok_or("model required")?
             .to_string();
-        for k in [
-            "temperature",
-            "top_p",
-            "stop",
-            "max_tokens",
-            "max_completion_tokens",
-            "response_format",
-            "logprobs",
-        ] {
-            if !v[k].is_null() {
-                return Err("unsupported generation option");
-            }
-        }
-        if !v["n"].is_null() && v["n"] != 1 {
-            return Err("only n=1 supported");
-        }
+        // Only supported options are read; never forward the raw request.
         let effort = v["reasoning_effort"].as_str().map(str::to_owned);
         let mut system = String::new();
         let mut msgs = Vec::new();
@@ -53,7 +38,14 @@ impl Turn {
                     if !m["content"].is_string() && !m["tool_calls"].is_array() {
                         return Err("text content required");
                     }
-                    msgs.push(m)
+                    let mut msg = m.clone();
+                    msg.as_object_mut().unwrap().retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "role" | "content" | "name" | "tool_calls" | "tool_call_id"
+                        )
+                    });
+                    msgs.push(msg)
                 }
                 _ => return Err("unsupported role"),
             }
@@ -61,21 +53,29 @@ impl Turn {
         if msgs.is_empty() {
             return Err("empty conversation");
         }
-        let choice = v["tool_choice"].clone();
-        let tools = if choice == "none" {
-            vec![]
-        } else {
-            v["tools"].as_array().cloned().unwrap_or_default()
-        };
-        let parallel = v["parallel_tool_calls"] != false;
-        for t in &tools {
-            if t["type"] != "function"
-                || !t["function"]["name"].is_string()
-                || t["function"]["strict"] == true
-            {
-                return Err("only non-strict functions supported");
+        let mut choice = v["tool_choice"].clone();
+        let mut tools = vec![];
+        if choice != "none" {
+            for t in v["tools"].as_array().into_iter().flatten() {
+                if t["type"] != "function" {
+                    continue;
+                }
+                let mut f = t["function"].clone();
+                if !f["name"].is_string() {
+                    return Err("function name required");
+                }
+                f.as_object_mut()
+                    .unwrap()
+                    .retain(|k, _| matches!(k.as_str(), "name" | "description" | "parameters"));
+                tools.push(json!({"type":"function","function":f}));
             }
         }
+        if tools.is_empty()
+            || (choice != "auto" && choice != "required" && choice["type"] != "function")
+        {
+            choice = Value::Null;
+        }
+        let parallel = v["parallel_tool_calls"] != false;
         if !tools.is_empty() {
             system.push_str(&format!("\nClient runs functions. To call, end with <tool_calls>[{{\"name\":\"fn\",\"arguments\":{{}}}}]</tool_calls>. No markdown. Functions: {}. Choice: {}. Parallel: {}",json!(tools),choice,parallel))
         }
@@ -196,6 +196,19 @@ fn usage(u: &Value) -> Option<Value> {
         x["completion_tokens_details"] = json!({"reasoning_tokens":n})
     }
     Some(x)
+}
+#[test]
+fn ignores_unsupported_options() {
+    let v = json!({"model":"test","messages":[{"role":"user","content":"hi","extra":"ignored"}],"temperature":0.7,"top_p":0.8,"stop":["ignored"],"max_tokens":1,"max_completion_tokens":2,"response_format":{"type":"json_object"},"logprobs":true,"n":3,"tools":[{"type":"custom"},{"type":"function","function":{"name":"demo","strict":true,"parameters":{"properties":{"strict":{"type":"string"}}}}}]});
+    let t = Turn::parse(&v).unwrap();
+    assert_eq!(t.tools.len(), 1);
+    assert!(t.tools[0]["function"].get("strict").is_none());
+    assert_eq!(
+        t.tools[0]["function"]["parameters"]["properties"]["strict"]["type"],
+        "string"
+    );
+    assert!(!t.prompt.contains("ignored"));
+    assert!(Turn::parse(&json!({"temperature":1})).is_err());
 }
 #[test]
 fn counts() {

@@ -200,10 +200,12 @@ impl Agent {
             ("thought_level", t.effort.as_ref()),
         ] {
             if let Some(v) = v {
-                let o = option(&s, key).ok_or("unsupported model option")?;
-                if !values(o).contains(v) {
+                let Some(o) = option(&s, key).filter(|o| values(o).contains(v)) else {
+                    if key == "thought_level" {
+                        continue;
+                    }
                     return Err("unsupported model option");
-                }
+                };
                 if o["currentValue"] != *v {
                     s = self
                         .rpc(

@@ -25,7 +25,7 @@ export ACCOUNTS=default
 
 不再读取旧 config.toml、antigravity-accounts.json，也不转换 OAuth 凭据。旧 Gemini Native 路由已移除，不提供 Anthropic Messages 或 Responses。每个账号一次处理一个请求，复用子进程，每轮新建会话。客户端须回传历史；角色和历史被序列化为文本，系统指令为追加而非替换。
 
-- 只支持文本和单个候选。不要依赖采样、长度、结构化输出或多模态参数。reasoning_effort 取决于 CLI 选项，当前不转发推理正文。
+- 只支持文本和单个候选。不支持的可选参数静默忽略，包括 temperature、top_p、stop、输出长度限制、response_format、logprobs、n 和工具 strict。客户端不能依赖这些约束。未提供的 reasoning_effort 档位沿用 CLI 默认值，当前不转发推理正文。
 - stream=true 返回 SSE。首个可交付事件之前没有心跳，反向代理应关闭缓冲并放宽读取超时。正常结束发送 finish_reason、可选 usage 和 [DONE]；中途失败不补成功尾帧。
 - stream_options.include_usage=true 请求回合末统计。根据总量和可选明细识别唯一可行的输入、输出组合，无法确定时省略。未返回不代表零。缓存读取不是缓存写入；不从上下文窗口估算消耗。计数语义待实测，不用于计费。
 - 工具通过提示词约定和解析文本模拟，不是原生函数流；只做部分参数校验，不支持 strict。客户端必须独立校验权限、参数和执行风险。拒绝本地工具请求不能替代操作系统沙箱。
