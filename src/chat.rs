@@ -17,6 +17,28 @@ pub struct Turn {
     parallel: bool,
 }
 const TAG: &str = "<tool_calls>";
+fn message_text(content: &Value) -> Result<String> {
+    if let Some(text) = content.as_str() {
+        return Ok(text.to_owned());
+    }
+    let parts = content.as_array().ok_or("text or text parts required")?;
+    let mut text = String::new();
+    for part in parts {
+        if !matches!(
+            part["type"].as_str(),
+            Some("text" | "input_text" | "output_text")
+        ) {
+            return Err("only text content parts are supported");
+        }
+        text.push_str(
+            part["text"]
+                .as_str()
+                .ok_or("missing text in content part")?,
+        );
+    }
+    Ok(text)
+}
+
 impl Turn {
     pub fn parse(v: &Value) -> Result<Self> {
         let model = v["model"]
@@ -31,14 +53,17 @@ impl Turn {
         for m in v["messages"].as_array().ok_or("messages required")? {
             match m["role"].as_str() {
                 Some("system" | "developer") => {
-                    system.push_str(m["content"].as_str().ok_or("text system required")?);
+                    system.push_str(&message_text(&m["content"])?);
                     system.push('\n')
                 }
                 Some("user" | "assistant" | "tool") => {
-                    if !m["content"].is_string() && !m["tool_calls"].is_array() {
-                        return Err("text content required");
-                    }
                     let mut msg = m.clone();
+                    if !(m["role"] == "assistant"
+                        && m["content"].is_null()
+                        && m["tool_calls"].is_array())
+                    {
+                        msg["content"] = Value::String(message_text(&m["content"])?);
+                    }
                     msg.as_object_mut().unwrap().retain(|key, _| {
                         matches!(
                             key.as_str(),
@@ -196,6 +221,24 @@ fn usage(u: &Value) -> Option<Value> {
         x["completion_tokens_details"] = json!({"reasoning_tokens":n})
     }
     Some(x)
+}
+#[test]
+fn accepts_chat_text_parts_and_preserves_tool_history() {
+    let t = Turn::parse(&json!({"model":"test","messages":[
+        {"role":"developer","content":[{"type":"text","text":"简答"}]},
+        {"role":"user","content":[{"type":"text","text":"你"},{"type":"text","text":"好"}]},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"a"}]},
+        {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"成功"}]}
+    ]}))
+    .unwrap();
+    let messages: Value = serde_json::from_str(&t.prompt).unwrap();
+    assert_eq!(t.system, "简答\n");
+    assert_eq!(messages[0]["content"], "你好");
+    assert_eq!(
+        messages[1]["tool_calls"][0]["id"],
+        messages[2]["tool_call_id"]
+    );
+    assert_eq!(messages[2]["content"], "成功");
 }
 #[test]
 fn ignores_unsupported_options() {
