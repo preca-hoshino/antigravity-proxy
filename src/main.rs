@@ -69,7 +69,10 @@ async fn execute(s: &Server, mut t: Turn, tx: &mpsc::Sender<Event>) -> acp::Resu
     .await
     .map_err(|_| "start timeout")??;
     let seconds = s.settings.read().await["timeout"].as_u64().unwrap_or(600);
-    let result = tokio::select! {_=tx.closed()=>Err("disconnected"),res=timeout(Duration::from_secs(seconds),ag.run(&mut t,tx))=>res.unwrap_or(Err("generation timeout")).and_then(|r|t.end(r))};
+    let result = timeout(Duration::from_secs(seconds), ag.run(&mut t, tx))
+        .await
+        .unwrap_or(Err("generation timeout"))
+        .and_then(|r| t.end(r));
     a.record(s, &result).await;
     match &result {
         Ok(end) => {
