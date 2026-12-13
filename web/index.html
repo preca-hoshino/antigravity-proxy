@@ -43,7 +43,7 @@
           <div class="brand-badge">A</div>
           <h1 class="brand-title">Antigravity Proxy</h1>
           <span id="app-version" class="badge badge-muted">v1.0.0</span>
-          <span id="app-transport" class="badge badge-emerald">ACP</span>
+          <span id="app-transport" class="badge badge-emerald">HTTP</span>
           <span id="loopback-badge" class="badge badge-amber hidden" title="No api_key or web_password configured">LOCAL OPEN</span>
         </div>
 
@@ -55,8 +55,16 @@
 
           <div class="divider-v"></div>
 
+          <label class="select-wrap" title="Transport Mode">
+            <select id="mode-selector" class="select-inline">
+              <option value="http">模式：HTTP</option>
+              <option value="acp">模式：ACP</option>
+            </select>
+          </label>
+
           <label class="select-wrap" title="Account Rotation Strategy">
             <select id="strategy-selector" class="select-inline">
+              <option value="hybrid">策略：智能混合</option>
               <option value="round_robin">策略：轮询</option>
               <option value="priority">策略：优先级</option>
             </select>
@@ -104,6 +112,7 @@
               <h2 class="section-title">账号管理 <span class="section-comment">// 状态与配额</span></h2>
             </div>
             <div class="section-actions">
+              <button id="btn-reset-cooldowns" class="btn btn-outline btn-xs hidden" title="重置所有 HTTP 账号冷却与健康分">重置冷却</button>
               <input class="input search" id="find-account" placeholder="搜索账号">
               <div class="live-indicator">
                 <span class="dot-emerald"></span>
