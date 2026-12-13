@@ -12,7 +12,7 @@ use account::manager::AccountManager;
 use account::storage::{AccountStorage, AntigravityAccount};
 use axum::{
     body::Body,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -506,12 +506,7 @@ async fn run_serve(
         format!("{}:{}", config_arc.server.host, config_arc.server.port)
     };
 
-    let r = console::routes()
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat))
-        .layer(CorsLayer::permissive())
-        .with_state(s.clone());
+    let r = build_router(s.clone());
 
     println!(
         "{}",
@@ -553,6 +548,16 @@ async fn run_serve(
 
     axum::serve(tokio::net::TcpListener::bind(&listen_addr).await?, r).await?;
     Ok(())
+}
+
+fn build_router(s: App) -> Router {
+    console::routes()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .layer(DefaultBodyLimit::disable())
+        .layer(CorsLayer::permissive())
+        .with_state(s)
 }
 
 #[tokio::main]
@@ -1008,4 +1013,83 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn large_request_bodies_exceeding_2mib_are_accepted() {
+        let dir = std::env::temp_dir().join(format!("ag-body-limit-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("accounts");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Arc::new(AppConfig::default());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let manager = Arc::new(AccountManager::new(
+            AccountStorage::new(dir.join("http-accounts.json")),
+            config.clone(),
+            client,
+        ));
+        let http_state = Arc::new(AppState {
+            account_manager: manager,
+            config,
+            broadcaster: Arc::new(logger::LogBroadcaster::new()),
+            sensitive_words: SensitiveWordMatcher::new(&[]).unwrap(),
+        });
+        let server = Arc::new(Server {
+            accounts: RwLock::new(vec![]),
+            http_state,
+            slots: Semaphore::new(4),
+            api: "test-api-key".into(),
+            admin: "test-admin-key".into(),
+            root,
+            settings_path: dir.join("settings.json"),
+            cursor: Default::default(),
+            settings: RwLock::new(json!({
+                "mode": "acp",
+                "strategy": "hybrid",
+                "timeout": 600,
+                "http_proxy": ""
+            })),
+            logs: Mutex::default(),
+            control: Mutex::default(),
+        });
+
+        let app = build_router(server);
+        let large_text = "x".repeat(3 * 1024 * 1024);
+
+        let chat_req = Request::post("/v1/chat/completions")
+            .header("authorization", "Bearer test-api-key")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "claude-sonnet-4-5",
+                    "messages": [],
+                    "padding": large_text
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let chat_res = app.clone().oneshot(chat_req).await.unwrap();
+        assert_eq!(chat_res.status(), StatusCode::BAD_REQUEST);
+
+        let control_req = Request::post("/api/control")
+            .header("authorization", "Bearer test-admin-key")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "action": "unknown",
+                    "padding": large_text
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let control_res = app.oneshot(control_req).await.unwrap();
+        assert_ne!(control_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
